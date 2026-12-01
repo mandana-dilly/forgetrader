@@ -1,0 +1,9 @@
+[Unit]
+Description=ForgeTrader snapshot backup of state.json and journal.db, A then B (wheel-ops-1202)
+OnFailure=forgetrader-crash-alert@%n.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -I %h/forgetrader/deploy/backup.py %h/forgetrader %h/forgetrader-backups
+ExecStart=/usr/bin/python3 -I %h/forgetrader/deploy/backup.py %h/forgetrader-b %h/forgetrader-backups

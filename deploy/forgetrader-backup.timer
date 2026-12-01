@@ -1,0 +1,9 @@
+[Unit]
+Description=ForgeTrader backup, 09:15 Sydney Mon..Sat (clear of every run and digest minute)
+
+[Timer]
+OnCalendar=Mon..Sat 09:15 Australia/Sydney
+Persistent=false
+
+[Install]
+WantedBy=timers.target
