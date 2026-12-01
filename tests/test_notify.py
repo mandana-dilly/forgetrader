@@ -15,12 +15,24 @@ env files hold CANARY values, never a real token.
      load_env / send are crash_alert's own, not copies.
   NS /usr/bin/python3 -I deploy/notify.py: crash_alert imports (exit 1
      EnvError on a missing chat id, canary never printed), usage exit 2.
+  NA deploy/ is appended to sys.path, never inserted first, so it cannot
+     shadow the stdlib. Method: notify.py and crash_alert.py are copied into
+     a temp dir next to a decoy base64.py. base64 is stdlib, is first
+     imported AFTER notify's sys.path line (by crash_alert's urllib.request),
+     and is not loaded by notify's earlier imports (urllib itself is: pathlib
+     loads urllib.parse, so a decoy urllib could never bite); a probe asserts
+     that precondition so the test cannot go vacuous. The decoy prints a
+     marker and exits 97. The copy is run as in NS: with append the stdlib
+     base64 wins (exit 1 EnvError, no marker); with insert(0) the decoy wins
+     (exit 97, marker). In-process too: the only entry the import added is
+     deploy/, and it sits after the stdlib directory in sys.path.
 """
 import ast
 import contextlib
 import importlib.util
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,9 +43,11 @@ ROOT = os.path.dirname(TESTS)
 SCRIPT = Path(ROOT) / "deploy" / "notify.py"
 SYS_PY = "/usr/bin/python3"
 
+_PATH_BEFORE = list(sys.path)
 _spec = importlib.util.spec_from_file_location("notify", SCRIPT)
 nf = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(nf)
+_PATH_AFTER = list(sys.path)
 
 CANARY_TOKEN = "123456:CANARY-test_notify-token-NOT-A-KEY"
 CANARY_CHAT = "CANARY-chat-777"
@@ -197,8 +211,44 @@ def part_ns():
     clean_output(p.stdout + p.stderr, "NS usage")
 
 
+DECOY = "base64"
+DECOY_MARK = f"DECOY-{DECOY}-shadowed-stdlib"
+
+
+def part_na():
+    deploy = str(SCRIPT.parent)
+    added = [p for p in _PATH_AFTER if p not in _PATH_BEFORE]
+    check(added == [deploy], f"NA import added {added!r}, want deploy/ only")
+    stdlib = os.path.dirname(os.__file__)
+    check(deploy in _PATH_AFTER and stdlib in _PATH_AFTER
+          and _PATH_AFTER.index(deploy) > _PATH_AFTER.index(stdlib),
+          "NA deploy/ is not after the stdlib in sys.path")
+    if not os.path.exists(SYS_PY):
+        check(False, f"NA {SYS_PY} missing")
+        return
+    cwd = tempfile.mkdtemp(prefix="test_notify.cwd.")
+    probe = subprocess.run(
+        [SYS_PY, "-I", "-c", "import sys, unicodedata, pathlib; "
+         f"before = {DECOY!r} in sys.modules; import urllib.request; "
+         f"print(before, {DECOY!r} in sys.modules)"],
+        capture_output=True, text=True, cwd=cwd, timeout=30, env={})
+    check(probe.stdout == "False True\n",
+          f"NA precondition: {DECOY} not first loaded by urllib.request {probe.stdout!r}")
+    w = Path(tempfile.mkdtemp(prefix="test_notify.shadow."))
+    for f in ("notify.py", "crash_alert.py"):
+        shutil.copy2(SCRIPT.parent / f, w / f)
+    (w / f"{DECOY}.py").write_text(f"import sys\nprint({DECOY_MARK!r})\nsys.exit(97)\n")
+    p = subprocess.run([SYS_PY, "-I", str(w / "notify.py"), str(env_file(NO_CHAT_ENV)), "done"],
+                       capture_output=True, text=True, cwd=cwd, timeout=30, env={})
+    check(p.returncode == 1 and p.stderr == "notify: NOT SENT EnvError\n"
+          and DECOY_MARK not in p.stdout + p.stderr,
+          f"NA decoy {DECOY} shadowed the stdlib rc={p.returncode} "
+          f"marker={DECOY_MARK in p.stdout + p.stderr}")
+    clean_output(p.stdout + p.stderr, "NA shadow")
+
+
 def main():
-    for part in (part_nu, part_np, part_nc, part_nk, part_nx, part_ni, part_ns):
+    for part in (part_nu, part_np, part_nc, part_nk, part_nx, part_ni, part_ns, part_na):
         try:
             part()
         except Exception as e:  # a crash is reported, never a silent pass

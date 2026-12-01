@@ -22,8 +22,9 @@ import unicodedata
 from pathlib import Path
 
 # -I drops the script's directory from sys.path; put deploy/ back explicitly
-# so crash_alert (a sibling file) imports.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# so crash_alert (a sibling file) imports. Appended, never inserted first: a
+# file in deploy/ named like a stdlib module can never shadow the stdlib.
+sys.path.append(str(Path(__file__).resolve().parent))
 
 import crash_alert  # noqa: E402
 
