@@ -84,10 +84,10 @@ share qty, share price, flags. Flags:
   ACTIVITY_ONLY      an OPASN / OPEXP / OPEXC with no transition, or an OPTRD
                      with no OPASN / OPEXC to pair with
   MISMATCH:type      paired, but the broker type is not the expected one
-  ASSIGN_QTY_MISMATCH  an OPASN whose paired OPTRD share_qty is not 100 x the
-                     assigned contracts with the assignment's sign: put
-                     +100 x contracts (shares bought), call -100 x contracts
-                     (shares called away); contracts = |OPASN qty|
+  ASSIGN_RIGHT_UNKNOWN / ASSIGN_NO_SHARE_TRADE / ASSIGN_QTY_MISMATCH /
+  ASSIGN_PRICE_MISMATCH  an OPASN whose contract has no C/P right, or with no
+                     paired OPTRD, or whose OPTRD is not put +100 / call -100 x
+                     |OPASN qty| shares, or not at the strike (share_leg_flags)
 
 Last line: REPORT <label> orders=N matched=M activities=A
            activities_matched=P discrepancies=K
@@ -467,6 +467,33 @@ def assign_qty_ok(ev, t):
     return True
 
 
+def assign_price_ok(ev, t):
+    """True iff OPTRD t, paired with OPASN ev, trades at the contract's strike
+    (the last 8 digits / 1000), compared as Decimal. Unparseable is never ok."""
+    price = _dec(t["price"])
+    if _underlying(ev["symbol"]) is None or price is None:
+        return False
+    return price == Decimal(ev["symbol"][-8:]).scaleb(-3)
+
+
+def share_leg_flags(ev, t):
+    """Flags for OPASN ev and its paired OPTRD t (None if unpaired). A contract
+    without an OCC C/P right fails closed: ASSIGN_RIGHT_UNKNOWN, nothing else
+    is checked. No OPTRD: ASSIGN_NO_SHARE_TRADE. Else ASSIGN_QTY_MISMATCH
+    (assign_qty_ok) and ASSIGN_PRICE_MISMATCH (assign_price_ok), each on its
+    own."""
+    if _underlying(ev["symbol"]) is None:
+        return ["ASSIGN_RIGHT_UNKNOWN"]
+    if t is None:
+        return ["ASSIGN_NO_SHARE_TRADE"]
+    flags = []
+    if not assign_qty_ok(ev, t):
+        flags.append("ASSIGN_QTY_MISMATCH")
+    if not assign_price_ok(ev, t):
+        flags.append("ASSIGN_PRICE_MISMATCH")
+    return flags
+
+
 def match_activities(transitions, activities):
     """ACTIVITY rows: dict(symbol, stage_from, stage_to, trigger, journal_ts,
     expected, broker_type, broker_date, broker_qty, share_qty, share_price,
@@ -494,9 +521,8 @@ def match_activities(transitions, activities):
                 "broker_type": a and a["type"], "broker_date": a and a["date"],
                 "broker_qty": a and a["qty"],
                 "share_qty": s and s["qty"], "share_price": s and s["price"],
-                "flags": ["ASSIGN_QTY_MISMATCH"] if (
-                    s and a["type"] == ActivityType.OPASN.value
-                    and not assign_qty_ok(a, s)) else [],
+                "flags": share_leg_flags(a, s) if (
+                    a and a["type"] == ActivityType.OPASN.value) else [],
                 "matched": tr is not None and a is not None}
 
     rows, used = [], set()

@@ -32,6 +32,10 @@ alpaca TradingClient are patched for the duration of each call.
   AS activity --since: after = since - 1 day, both sides filtered.
   AX seam: CSP_OPEN to HOLDING and CC_OPEN to HOLDING written by
      fs.reconcile_and_handle pair with OPASN / OPEXP.
+  T1 OPASN share leg (B's real BAC cycle): put +100 / call -100 at the strike
+     OK (T1a, T1b); ASSIGN_QTY_MISMATCH call +100 (T1c), put +200 (T1d);
+     ASSIGN_PRICE_MISMATCH call at 49.01 (T1e); ASSIGN_NO_SHARE_TRADE, exit 3
+     (T1f); OPEXP has no share leg (T1g); ASSIGN_RIGHT_UNKNOWN (T1r).
   AE activity errors: broker exception type name only, malformed activity.
   A  AST isolation: no call named submit / cancel / replace / close /
      exercise / delete / post / patch, no getattr / eval / exec; the only
@@ -706,8 +710,101 @@ def ax_seam_reconcile_activities():
     # the broker says the call was assigned: the journal says expired
     acts[2] = opasn(CALL, date(2027, 1, 15))
     rc, out, *_ = run(d, broker, activities=acts)
-    check(rc == 3 and act_line(out, CALL).endswith("flags=MISMATCH:type"),
+    check(rc == 3 and act_line(out, CALL).endswith(
+          "flags=ASSIGN_NO_SHARE_TRADE,MISMATCH:type"),
           f"AX mismatch rc={rc} {act_line(out, CALL)!r}")
+
+
+# B's real cycle (1 Dec): put assigned 20 Nov at 47.50, call 27 Nov at 49.00.
+BAC_PUT = "BAC261120P00047500"
+BAC_CALL = "BAC261127C00049000"
+BAC_LEGS = [
+    ("b1", BAC_PUT, T0, fs.CSP_PENDING, fs.CSP_OPEN, utc(2026, 11, 23), fs.HOLDING),
+    ("b2", BAC_CALL, utc(2026, 11, 24), fs.CC_PENDING, fs.CC_OPEN, utc(2026, 12, 1), fs.FLAT),
+]
+
+
+def bac_report(tag, put_trade, call_trade, legs=BAC_LEGS):
+    """The BAC cycle's report with the put / call OPTRD given as (qty, price),
+    or None for no OPTRD. Returns rc, out, err."""
+    d = tmpdir(f"acct{tag}")
+    broker = cycle(d, legs)
+    acts = [opasn(BAC_PUT, date(2026, 11, 20)), opasn(BAC_CALL, date(2026, 11, 27))]
+    for (day, trade) in ((date(2026, 11, 20), put_trade), (date(2026, 11, 27), call_trade)):
+        if trade is not None:
+            acts.append(optrd("BAC", day, *trade))
+    rc, out, err, *_ = run(d, broker, activities=acts)
+    return rc, out, err
+
+
+@scenario
+def t1_share_leg():
+    rc, out, err = bac_report("T1ab", ("100", "47.5"), ("-100", "49"))
+    ln = act_line(out, BAC_PUT)
+    check(rc == 0 and ln == (
+        f"ACTIVITY symbol={BAC_PUT} from=CSP_OPEN to=HOLDING trigger=assigned "
+        "journal_ts=2026-11-23T14:00:00+00:00 expected=OPASN broker_type=OPASN "
+        "broker_date=2026-11-20 broker_qty=1 share_qty=100 share_price=47.5 flags=OK"),
+        f"T1a put +100 at 47.5 rc={rc} {ln!r} err={err!r}")
+    ln = act_line(out, BAC_CALL)
+    check(rc == 0 and ln == (
+        f"ACTIVITY symbol={BAC_CALL} from=CC_OPEN to=FLAT trigger=called_away "
+        "journal_ts=2026-12-01T14:00:00+00:00 expected=OPASN broker_type=OPASN "
+        "broker_date=2026-11-27 broker_qty=1 share_qty=-100 share_price=49 flags=OK"),
+        f"T1b call -100 at 49 rc={rc} {ln!r}")
+    check(last(out) == "REPORT acctT1ab orders=2 matched=2 activities=2 "
+                       "activities_matched=2 discrepancies=0", f"T1b last {last(out)!r}")
+
+    rc, out, err = bac_report("T1c", ("100", "47.5"), ("100", "49"))
+    check(rc == 3 and act_line(out, BAC_CALL).endswith("share_qty=100 share_price=49 "
+                                                       "flags=ASSIGN_QTY_MISMATCH")
+          and act_line(out, BAC_PUT).endswith("flags=OK")
+          and last(out).endswith("discrepancies=1"), f"T1c call +100 rc={rc} {act_lines(out)!r}")
+
+    rc, out, err = bac_report("T1d", ("200", "47.5"), ("-100", "49"))
+    check(rc == 3 and act_line(out, BAC_PUT).endswith("share_qty=200 share_price=47.5 "
+                                                      "flags=ASSIGN_QTY_MISMATCH")
+          and act_line(out, BAC_CALL).endswith("flags=OK")
+          and last(out).endswith("discrepancies=1"), f"T1d put +200 rc={rc} {act_lines(out)!r}")
+
+    rc, out, err = bac_report("T1e", ("100", "47.5"), ("-100", "49.01"))
+    check(rc == 3 and act_line(out, BAC_CALL).endswith("share_qty=-100 share_price=49.01 "
+                                                       "flags=ASSIGN_PRICE_MISMATCH")
+          and act_line(out, BAC_PUT).endswith("flags=OK")
+          and last(out).endswith("discrepancies=1"), f"T1e call at 49.01 rc={rc} {act_lines(out)!r}")
+    # Decimal, never float: trailing zeros equal, a tenth of a cent is not
+    ev, opt = {"symbol": BAC_PUT, "qty": "1"}, {"qty": "100"}
+    check(jr.assign_price_ok(ev, {**opt, "price": "47.500"})
+          and not jr.assign_price_ok(ev, {**opt, "price": "47.501"})
+          and not jr.assign_price_ok(ev, {**opt, "price": None})
+          and not jr.assign_price_ok(ev, {**opt, "price": "x"}), "T1e Decimal compare")
+
+    rc, out, err = bac_report("T1f", None, ("-100", "49"))
+    check(rc == 3 and act_line(out, BAC_PUT).endswith("share_qty=- share_price=- "
+                                                      "flags=ASSIGN_NO_SHARE_TRADE")
+          and act_line(out, BAC_CALL).endswith("flags=OK")
+          and last(out) == "REPORT acctT1f orders=2 matched=2 activities=2 "
+                           "activities_matched=2 discrepancies=1",
+          f"T1f no OPTRD rc={rc} {out!r}")
+
+    d = tmpdir("acctT1g")
+    broker = cycle(d, [
+        ("g1", BAC_PUT, T0, fs.CSP_PENDING, fs.CSP_OPEN, utc(2026, 11, 23), fs.FLAT),
+        ("g2", BAC_CALL, utc(2026, 11, 24), fs.CC_PENDING, fs.CC_OPEN, utc(2026, 12, 1),
+         fs.HOLDING)])
+    rc, out, err, *_ = run(d, broker, activities=[opexp(BAC_PUT, date(2026, 11, 20)),
+                                                  opexp(BAC_CALL, date(2026, 11, 27))])
+    check(rc == 0 and len(act_lines(out)) == 2
+          and all(ln.endswith("share_qty=- share_price=- flags=OK") for ln in act_lines(out))
+          and last(out).endswith("discrepancies=0"), f"T1g OPEXP rc={rc} {act_lines(out)!r}")
+
+    # no C/P right in the OCC position: fails closed, nothing else checked
+    bad = "BAC261120X00047500"
+    rc, out, err, *_ = run(journal(tmpdir("acctT1r")), [], activities=[
+        opasn(bad, date(2026, 11, 20)), optrd("BAC", date(2026, 11, 20), "100", "47.5")])
+    check(rc == 3 and act_line(out, bad).endswith("flags=ASSIGN_RIGHT_UNKNOWN,ACTIVITY_ONLY")
+          and act_line(out, "BAC").endswith("flags=ACTIVITY_ONLY"),
+          f"T1r right X rc={rc} {act_lines(out)!r}")
 
 
 @scenario
