@@ -17,6 +17,12 @@ alpaca TradingClient are patched for the duration of each call.
   P  pagination: more orders than one page, a submitted_at tie across the
      page boundary, request fields; a stalled full page is exit 1.
   S  --since: both sides filtered, first request after = since - overlap.
+  L  F12 pending vs terminal (runs read read-only): L1 pending_new/filled, no
+     strictly later run (an earlier one only): LAG, discrepancies=0, exit 0.
+     L2 the same plus a later run (a HALT): STUCK_PENDING, discrepancies=1,
+     exit 3. L3 only a run with ts EQUAL to the order ts: LAG. L4
+     filled/filled with a later run: OK. L5 pending/pending with a later run:
+     OK. L6 one LAG plus one MISMATCH:qty elsewhere: discrepancies=1.
   R  read-only: sha256 + mtime_ns + dir listing unchanged; a missing journal
      is not created, exit 1, no credentials read.
   N  paper not True refused before any client or list call.
@@ -108,11 +114,12 @@ def iso(t):
     return t.isoformat()
 
 
-def journal(d, orders=(), decisions=()):
+def journal(d, orders=(), decisions=(), runs=()):
     """orders: dicts for one submit each (coid, symbol, side, qty, limit,
     status or None for intent only, ts). decisions: (ts, stage_from,
     stage_to, pending_order_status) recorded as reconcile_and_handle does
-    (detail = json.dumps of the broker snapshot)."""
+    (detail = json.dumps of the broker snapshot). runs: (ts, outcome)
+    recorded through fs.record_run."""
     conn = fs.journal_connect(d / "journal.db")
     for o in orders:
         run_id = fs.new_run_id()
@@ -131,6 +138,8 @@ def journal(d, orders=(), decisions=()):
                 "call_open": st == fs.CC_OPEN, "pending_order_status": pos}
         fs.record_decision(conn, fs.new_run_id(), sf, st,
                            f"{sf}->{st} (x)", detail=json.dumps(snap), ts=iso(ts))
+    for ts, outcome in runs:
+        fs.record_run(conn, fs.new_run_id(), outcome, ts=iso(ts))
     conn.close()
     return d
 
@@ -303,7 +312,8 @@ def c_clean():
                "broker_status=filled filled_qty=1 filled_avg_price=0.16 flags=OK", f"C c1 {l1!r}")
     check("journal_status=canceled broker_status=canceled" in line_for(out, "c2"), "C c2 resolved")
     check("journal_status=accepted broker_status=filled" in line_for(out, "c3")
-          and "flags=OK" in line_for(out, "c3"), "C c3 non-terminal journal is not a contradiction")
+          and line_for(out, "c3").endswith("flags=LAG"),
+          "C c3 non-terminal journal is not a contradiction (LAG: no later run)")
     check(env.cred_calls == 1 and len(env.built) == 1, "C one credentials read, one client")
     a, kw = env.built[0]
     check(a == (KEY, SECRET) and kw == {"paper": True}, "C TradingClient(key, secret, paper=True)")
@@ -447,6 +457,98 @@ def s_since():
                           border("new", PUT, "accepted", ts=since + timedelta(hours=1))])
     check(rc == 0 and last(out) == "REPORT acctS orders=2 matched=2 activities=0 activities_matched=0 discrepancies=0",
           f"S no since {last(out)!r}")
+
+
+def _pending_case(name, j_status, b_status, runs, extra=()):
+    """One order L at T0 (journal result status j_status, broker b_status),
+    plus extra (journal order dict, broker order) pairs."""
+    d = tmpdir(name)
+    journal(d, orders=[dict(coid="L", symbol=PUT, limit=0.16, status=j_status, ts=T0),
+                       *(o for o, _ in extra)], runs=runs)
+    filled = b_status == "filled"
+    rc, out, err, *_ = run(d, [border("L", PUT, b_status, ts=T0,
+                                      filled_qty="1" if filled else "0",
+                                      filled_avg_price="0.16" if filled else None),
+                               *(b for _, b in extra)])
+    return rc, out, err
+
+
+def _order_l(j_status, b_status, flags):
+    filled = b_status == "filled"
+    return (f"ORDER coid=L symbol={PUT} side=sell qty=1 limit=0.16 "
+            f"journal_status={j_status} broker_status={b_status} "
+            f"filled_qty={'1' if filled else '0'} "
+            f"filled_avg_price={'0.16' if filled else '-'} flags={flags}")
+
+
+@scenario
+def l1_lag():
+    rc, out, err = _pending_case("acctL1", "pending_new", "filled",
+                                 runs=[(T0 - timedelta(hours=3), "live:noop:FLAT stable")])
+    ln = line_for(out, "L")
+    check(ln == _order_l("pending_new", "filled", "LAG"), f"L1 line {ln!r}")
+    check(rc == 0, f"L1 exit {rc} err={err!r}")
+    check(last(out) == "REPORT acctL1 orders=1 matched=1 activities=0 activities_matched=0 "
+          "discrepancies=0", f"L1 last {last(out)!r}")
+
+
+@scenario
+def l2_stuck_pending():
+    rc, out, err = _pending_case("acctL2", "pending_new", "filled",
+                                 runs=[(T0 - timedelta(hours=3), "live:noop:FLAT stable"),
+                                       (T0 + timedelta(hours=2), "live:HALT:clock")])
+    ln = line_for(out, "L")
+    check(ln == _order_l("pending_new", "filled", "STUCK_PENDING"), f"L2 line {ln!r}")
+    check(rc == 3, f"L2 exit {rc} err={err!r}")
+    check(last(out) == "REPORT acctL2 orders=1 matched=1 activities=0 activities_matched=0 "
+          "discrepancies=1", f"L2 last {last(out)!r}")
+
+
+@scenario
+def l3_equal_ts_is_lag():
+    rc, out, err = _pending_case("acctL3", "pending_new", "filled",
+                                 runs=[(T0, "live:submitted_csp")])
+    ln = line_for(out, "L")
+    check(ln == _order_l("pending_new", "filled", "LAG"), f"L3 line {ln!r}")
+    check(rc == 0 and last(out).endswith(" discrepancies=0"),
+          f"L3 exit {rc} last {last(out)!r}")
+
+
+@scenario
+def l4_filled_filled_ok():
+    rc, out, err = _pending_case("acctL4", "filled", "filled",
+                                 runs=[(T0 + timedelta(hours=2), "live:noop:CSP_OPEN stable")])
+    ln = line_for(out, "L")
+    check(ln == _order_l("filled", "filled", "OK"), f"L4 line {ln!r}")
+    check(rc == 0 and last(out).endswith(" discrepancies=0"),
+          f"L4 exit {rc} last {last(out)!r}")
+
+
+@scenario
+def l5_pending_pending_unchanged():
+    rc, out, err = _pending_case("acctL5", "pending_new", "pending_new",
+                                 runs=[(T0 + timedelta(hours=2), "live:noop:CSP_PENDING")])
+    ln = line_for(out, "L")
+    check(ln == _order_l("pending_new", "pending_new", "OK"), f"L5 line {ln!r}")
+    check(rc == 0 and last(out).endswith(" discrepancies=0"),
+          f"L5 exit {rc} last {last(out)!r}")
+
+
+@scenario
+def l6_lag_plus_real_discrepancy():
+    t1 = T0 - timedelta(days=2)
+    other = (dict(coid="Q", symbol=PUT, limit=0.16, status="accepted", ts=t1),
+             border("Q", PUT, "accepted", qty="2", ts=t1))
+    rc, out, err = _pending_case("acctL6", "pending_new", "filled",
+                                 runs=[(t1 + timedelta(hours=1), "live:noop:CSP_PENDING")],
+                                 extra=[other])
+    check(line_for(out, "L") == _order_l("pending_new", "filled", "LAG"),
+          f"L6 LAG line {line_for(out, 'L')!r}")
+    check(line_for(out, "Q").endswith("flags=MISMATCH:qty broker_qty=2"),
+          f"L6 Q line {line_for(out, 'Q')!r}")
+    check(rc == 3, f"L6 exit {rc} err={err!r}")
+    check(last(out) == "REPORT acctL6 orders=2 matched=2 activities=0 activities_matched=0 "
+          "discrepancies=1", f"L6 last {last(out)!r}")
 
 
 def act_lines(out):

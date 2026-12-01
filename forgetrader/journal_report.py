@@ -76,6 +76,15 @@ shows broker_<field>. Flags:
                      from the broker status. A non-terminal journal status
                      ("new", "accepted", ...) is an earlier observation, not
                      a contradiction.
+  LAG                the journal status is LIVE (forgetrader_state's
+                     ORDER_STATUS_CLASS) and the broker status is in TERMINAL,
+                     and no runs row has a ts strictly later than the order's
+                     journal ts (its first row): no run has looked since the
+                     submit. Since B8 every row of a run shares one ts, so the
+                     submitting run never counts. NOT a discrepancy.
+  STUCK_PENDING      the same, but a strictly later runs row exists (any
+                     outcome, HALT included): a run looked and the journal
+                     still holds it pending.
 
 Per transition or unpaired activity one ACTIVITY line: symbol, from, to,
 trigger, journal ts, expected type, broker type, broker date, broker qty,
@@ -92,7 +101,8 @@ share qty, share price, flags. Flags:
 Last line: REPORT <label> orders=N matched=M activities=A
            activities_matched=P discrepancies=K
   N = ORDER lines, M = coids present on both sides, A = ACTIVITY lines,
-  P = transitions paired with an activity, K = lines (both kinds) with any flag.
+  P = transitions paired with an activity, K = lines (both kinds) with any
+  flag other than LAG (NOT_DISCREPANCY).
 Exit 0 only if K == 0; 3 if K > 0; 1 on any error or refusal (argparse
 errors included). Never prints a key, token or URL: an exception prints its
 type name only.
@@ -116,6 +126,7 @@ PAGE_OVERLAP = timedelta(seconds=1)
 TERMINAL = frozenset({"filled", "canceled", "expired", "rejected", "replaced"})
 PENDING_STAGES = (fs.CSP_PENDING, fs.CC_PENDING)
 FIELDS = ("symbol", "side", "qty", "limit")
+NOT_DISCREPANCY = frozenset({"LAG"})
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 ACTIVITIES_PATH = "/account/activities"
@@ -182,8 +193,8 @@ def _ts(text):
 # --------------------------------------------------------------------------- #
 
 def _read_journal(path):
-    """(orders rows, decisions rows) from journal.db opened mode=ro. The
-    connection is local and released on return; nothing is ever written."""
+    """(orders rows, decisions rows, runs rows) from journal.db opened mode=ro.
+    The connection is local and released on return; nothing is ever written."""
     if not path.is_file():
         raise ReportError(f"journal missing: {path.name}")
     try:
@@ -197,9 +208,12 @@ def _read_journal(path):
             "SELECT rowid, ts, stage_from, stage_to, action, detail "
             "FROM decisions ORDER BY rowid"
         ).fetchall()
+        runs = conn.execute(
+            "SELECT rowid, ts, outcome FROM runs ORDER BY rowid"
+        ).fetchall()
     except sqlite3.Error as e:
         raise ReportError(f"journal unreadable: {type(e).__name__}")
-    return orders, decisions
+    return orders, decisions, runs
 
 
 def _resolve_orders(orders, decisions):
@@ -376,6 +390,18 @@ def status_contradicts(journal_status, broker_status):
     return journal_status in TERMINAL and journal_status != broker_status
 
 
+def pending_flag(journal_status, broker_status, order_ts, run_ts):
+    """LAG / STUCK_PENDING for a journal LIVE status against a TERMINAL broker
+    status, else None. run_ts: every runs row ts; only one strictly later
+    than order_ts makes it STUCK_PENDING."""
+    if (fs.ORDER_STATUS_CLASS.get(journal_status) != "LIVE"
+            or broker_status not in TERMINAL):
+        return None
+    if any(t > order_ts for t in run_ts):
+        return "STUCK_PENDING"
+    return "LAG"
+
+
 def _broker_fields(o):
     return {"symbol": o.symbol, "side": _val(o.side), "qty": o.qty,
             "limit": o.limit_price}
@@ -388,10 +414,10 @@ def _field_differs(field, j, b):
     return j != b
 
 
-def match(jmap, jnone, border):
+def match(jmap, jnone, border, run_ts=()):
     """Rows: dict(coid, shown fields, journal_status, broker_status, filled_qty,
-    filled_avg_price, flags, broker_diff, matched). Raises on a duplicate
-    broker coid."""
+    filled_avg_price, flags, broker_diff, matched). run_ts: the ts of every
+    runs row (pending_flag). Raises on a duplicate broker coid."""
     bmap, bnone = {}, []
     for o in border:
         if not o.client_order_id:
@@ -429,6 +455,9 @@ def match(jmap, jnone, border):
                     row["broker_diff"][f] = bf[f]
             if status_contradicts(j["status"], row["broker_status"]):
                 row["flags"].append("MISMATCH:status")
+            pf = pending_flag(j["status"], row["broker_status"], j["ts"], run_ts)
+            if pf is not None:
+                row["flags"].append(pf)
         rows.append(row)
 
     for e in jnone:
@@ -608,13 +637,14 @@ def main(argv=None):
         if d != Path(credentials._ENV_PATH).resolve().parent:
             raise ReportError("account_dir_mismatch: DIR is not the checkout "
                               "this code runs from")
-        orders, decisions = _read_journal(d / "journal.db")
+        orders, decisions, runs = _read_journal(d / "journal.db")
+        run_ts = [_ts(r["ts"]) for r in runs]
         jmap, jnone = journal_orders(orders, decisions, args.since)
         transitions = journal_transitions(orders, decisions, args.since)
         client = build_trading_client()
         border = list_broker_orders(client, args.since)
         activities = list_broker_activities(client, args.since)
-        rows = match(jmap, jnone, border)
+        rows = match(jmap, jnone, border, run_ts)
         arows = match_activities(transitions, activities)
     except ReportError as e:
         print(f"ERROR {label} {_fmt(e)}", file=sys.stderr)
@@ -629,7 +659,8 @@ def main(argv=None):
         print(render_activity(r))
     matched = sum(1 for r in rows if r["matched"])
     amatched = sum(1 for r in arows if r["matched"])
-    discrepancies = sum(1 for r in rows + arows if r["flags"])
+    discrepancies = sum(1 for r in rows + arows
+                        if set(r["flags"]) - NOT_DISCREPANCY)
     print(f"REPORT {label} orders={len(rows)} matched={matched} "
           f"activities={len(arows)} activities_matched={amatched} "
           f"discrepancies={discrepancies}")
