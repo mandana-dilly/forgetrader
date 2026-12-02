@@ -12,10 +12,15 @@ stages and the rollback, by `tests/test_recovery_drill.py` (fake broker, tempdir
   beside the code that runs (credentials.py:7), so every python command starts with
   `cd ~/forgetrader-b`. Never run them from `~/forgetrader` (A's keys).
 - **When:** AFTER the 1 Dec cycle has resolved (docs/prereg/B_CYCLE_2026-12-01.md) and B's
-  wheel is FLAT or HOLDING. Never inside B's 10:45 or 13:15 ET timer windows
+  wheel is FLAT, HOLDING or CSP_OPEN. Never inside B's 10:45 or 13:15 ET timer windows
   (deploy/b/install_b.py:70-73), and not 16:30-16:40 ET (B digest at 16:35,
   deploy/b/install_b.py:74-77, reads state.json). A weekday after 14:00 ET or any weekend
   time is clear.
+  A CSP_OPEN drill (brief drill-csp-1202) only on a day BEFORE the contract's expiry date
+  (`YYMMDD` in `contract_symbol`), never on or after expiry day until the next timer run has
+  reconciled the put away (CSP_OPEN to HOLDING or FLAT): from expiry day on, the put's
+  disappearance is a real transition (forgetrader_state.py:300-308), not a drill. Step 5d
+  refuses on or after the expiry date.
 - One block per paste. Bracketed paste is on: read the block at the prompt, then Enter.
   Output goes to chat only, never back into the shell (docs/INSTRUCTIONS.md:92). Overwrites
   use `>|` (noclobber). Each block checks before it writes and chains the write with `&&`.
@@ -31,8 +36,9 @@ stages and the rollback, by `tests/test_recovery_drill.py` (fake broker, tempdir
 cd ~/forgetrader-b && TZ=America/New_York date && jq -r '.wheel.stage' state.json && jq '{wheel, last_run}' state.json && systemctl --user --no-pager list-timers forgetrader-b-run.timer
 ```
 
-Expect: ET time outside the windows above; stage `FLAT` or `HOLDING` (any other stage: do
-not run the drill today); `last_run.outcome` a `live:` noop or transition (no `HALT`); the
+Expect: ET time outside the windows above; stage `FLAT`, `HOLDING` or `CSP_OPEN` (CSP_OPEN
+only before the put's expiry date, see When; any other stage: do not run the drill today);
+`last_run.outcome` a `live:` noop or transition (no `HALT`); the
 timer listed with its next run.
 
 ## Step 1: stop B's timer
@@ -151,6 +157,55 @@ Expect: the `copy ticker=BAC cost_basis=N last put=BAC...P...` line, then the wh
 Rollback. A whole-number basis may print as `48` or `48.0`; both pass the basis check
 (forgetrader_state.py:156-164).
 
+### 5d: CSP_OPEN only, set the wheel from broker and journal (brief drill-csp-1202)
+
+File:line in 5d is at base 485c63fdd056e78672ba9d02eb6084d4cdcc6473. At CSP_OPEN step 2
+prints `CSP_OPEN` as the stage, and step 5a shows `"open_orders": []` and `"positions"` one
+entry: the short put, `"qty": -1`, no shares. Map it: a short put and no shares is CSP_OPEN
+(the only noop at CSP_OPEN, forgetrader_state.py:295-299). 5b runs unchanged (FLAT state with
+the put in `positions`); this block then sets the wheel.
+
+What the dry-run reads at CSP_OPEN: `stage`; `ticker` (the shares count, and any other
+position is a HALT, forgetrader_state.py:662, 679-687); `contract_symbol` (the short put
+must match it at qty -1, else `HALT:snapshot unexpected position`, forgetrader_state.py:663,
+681-701; its expiry and strike are read again when the put goes, forgetrader_state.py:197-204,
+304-305). `client_order_id` is read only at the PENDING stages (run.py:259-260,
+forgetrader_state.py:666-670). The engine's own CSP_OPEN wheel is the one place_csp wrote
+(submit.py:85-91) with `client_order_id` cleared at the fill (forgetrader_state.py:206-207),
+so the values the block sets and where each comes from:
+
+- `contract_symbol`: the broker's one position, a short put (qty -1, OCC symbol, right P),
+  read through B's `.env` as 5a does.
+- `ticker`: that symbol minus its 15-character OCC tail (YYMMDD, P, 8 strike digits; the
+  same split as submit.py:28, 53).
+- `opened_at`: the `ts` of B's journal `orders` rows for that symbol; place_csp writes both
+  rows with `ts` = the `opened_at` it sets (submit.py:89, 106-115). Read-only query.
+- `stage` = `CSP_OPEN`; `cost_basis`, `intent`, `strike`, `expiry`, `client_order_id` stay
+  `null` from 5b (submit.py:90-91, forgetrader_state.py:206-207, 454-464).
+
+The block prints every value first, then refuses unless the broker's put equals the last put
+B sold in its journal, ticker and put equal the copy's, and today (ET) is before the put's
+expiry date. Only then the jq write to a temp file in the same dir, `chmod --reference`, `mv`.
+
+```bash
+cd ~/forgetrader-b && D=$(ls -1d ~/drill-b-* | tail -1) && [ "$(cat "$D"/STAGE)" = CSP_OPEN ] && [ "$(jq -r '.wheel.stage' state.json)" = FLAT ] && C=$(.venv/bin/python -c "import re, forgetrader_state as fs; f=fs.read_broker_financials(); p=f['positions']; print(p[0]['symbol'] if len(p) == 1 and p[0]['qty'] == -1 and not f['open_orders'] and re.fullmatch('[A-Z]{1,6}[0-9]{6}P[0-9]{8}', p[0]['symbol']) else '')") && T=${C%???????????????} && P=$(sqlite3 -readonly journal.db "SELECT symbol FROM orders WHERE side = 'sell' AND substr(symbol, -9, 1) = 'P' ORDER BY rowid DESC LIMIT 1;") && O=$(sqlite3 -readonly journal.db "SELECT ts FROM orders WHERE symbol = '$C' AND side = 'sell' ORDER BY rowid DESC LIMIT 1;") && echo "broker put=$C ticker=$T last put=$P opened_at=$O today_et=$(TZ=America/New_York date +%y%m%d)" && [ -n "$C" ] && [ -n "$T" ] && [ -n "$O" ] && [ "$C" = "$P" ] && [ "$C" = "$(jq -r '.wheel.contract_symbol' "$D"/state.json)" ] && [ "$T" = "$(jq -r '.wheel.ticker' "$D"/state.json)" ] && [ "$(TZ=America/New_York date +%y%m%d)" \< "${C: -15:6}" ] && jq --arg c "$C" --arg t "$T" --arg o "$O" '.wheel.stage = "CSP_OPEN" | .wheel.ticker = $t | .wheel.contract_symbol = $c | .wheel.opened_at = $o' state.json >| state.json.drill.tmp && chmod --reference=state.json state.json.drill.tmp && mv state.json.drill.tmp state.json && jq '.wheel' state.json
+```
+
+Expect: the `broker put=TICKERyymmddP........ ticker=TICKER last put=` (the same symbol)
+`opened_at=TS today_et=yymmdd` line, then the wheel: `"stage": "CSP_OPEN"`, `"ticker"`,
+`"contract_symbol"` and `"opened_at"` as printed, every other key (`cost_basis`, `intent`,
+`strike`, `expiry`, `client_order_id`) `null`. No wheel printed = a check failed and nothing
+was written: Rollback. Then step 6. At CSP_OPEN the dry-run does not scan (run.py:363, 435),
+so its last stdout line is the RUN OK line alone, and the pass is:
+
+- CSP_OPEN: `RUN OK  stage=CSP_OPEN  action=noop:CSP_OPEN stable  state: /home/forge/forgetrader-b/state.json`
+  (run.py:522-523), exit 0; step 6's second block prints `dryrun:noop:CSP_OPEN stable` then
+  `WHEEL_MATCHES_COPY`.
+
+A wrong or missing `contract_symbol` does not give that noop: the short put is then an
+unexpected position, `HALT:snapshot unexpected position SYMBOL qty -1`, exit 4
+(forgetrader_state.py:686-687, run.py:334-342): Rollback.
+
 ## Step 6: the dry-run must return noop:STAGE (exit 0)
 
 ```bash
@@ -217,3 +272,12 @@ copy. Rollback case: a rebuild left at FLAT while the broker holds 100 BAC HALTs
 `dryrun:HALT:snapshot unexpected position BAC qty 100` (exit 4); restoring the copy gives
 `dryrun:noop:HOLDING stable`. Not simulated: systemctl, jq, sqlite3 and the shell checks
 (they run only on Baxman's terminal).
+
+CSP_OPEN (brief drill-csp-1202): seeded with the short put `BAC261218P00047000` (no shares,
+clock 2 Dec) and place_csp's two `orders` rows; the same steps 2-5b, then step 5d's values
+taken by its own python expression through the FakeBroker and its own SQL on a read-only
+journal connection, the doc's checks, the four-field write with the mode kept; the dry-run
+exits 0 with `dryrun:noop:CSP_OPEN stable`, the RUN OK line last, no scan, one clock read and
+no submit; the rebuilt wheel equals the copy. Negatives, same rebuild then `contract_symbol`
+wrong (`BAC261218P00046000`) or the key removed: neither gives the noop; both exit 4 with
+`dryrun:HALT:snapshot unexpected position BAC261218P00047000 qty -1`, wheel unchanged.

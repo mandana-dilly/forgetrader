@@ -10,6 +10,8 @@ FORGE_INSTANCE=b, for BOTH post-1-Dec stages:
 
   D1 FLAT     (CC_OPEN called away: wheel fresh, broker holds nothing)
   D2 HOLDING  (CC expired: wheel HOLDING BAC basis 48.00, broker 100 BAC)
+  D3 CSP_OPEN (brief drill-csp-1202: short put BAC261218P00047000, no
+              shares, a day before expiry)
 
 Each drill, in order (steps numbered as in the doc):
   2  timestamped copies of state.json and journal.db, sha256 equal
@@ -28,12 +30,19 @@ Each drill, in order (steps numbered as in the doc):
      the copied wheel
   R  rollback: a wrong rebuild (FLAT while the broker holds 100 BAC) HALTs
      (snapshot, exit 4); restoring the copy makes the dry-run noop again
+
+CSP_OPEN (doc step 5d): the values come from the FakeBroker through the
+doc's own read_broker_financials expression and from read-only journal
+queries with the doc's SQL, never from the copy; the copy is only compared.
+N1 / N2: the same rebuild with contract_symbol wrong / missing must NOT give
+noop:CSP_OPEN stable (observed: HALT:snapshot unexpected position, exit 4).
 """
 import contextlib
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -69,11 +78,22 @@ MONEY = {"equity": 5100.0, "cash": 300.0, "options_buying_power": 300.0}
 FRESH_WHEEL = {"stage": "FLAT", "ticker": None, "cost_basis": None, "intent": None,
                "contract_symbol": None, "strike": None, "expiry": None,
                "opened_at": None, "client_order_id": None}
+PUT = "BAC261218P00047000"  # expiry 2026-12-18, after CLOCK's ET date
+OPENED = "2026-11-30T15:00:00+00:00"  # place_csp's as_of_ts: opened_at and both orders ts
 STAGES = {
     "FLAT": {"wheel": FRESH_WHEEL, "positions": []},
     "HOLDING": {"wheel": dict(FRESH_WHEEL, stage="HOLDING", ticker="BAC", cost_basis=BASIS),
                 "positions": [["BAC", 100]]},
+    "CSP_OPEN": {"wheel": dict(FRESH_WHEEL, stage="CSP_OPEN", ticker="BAC",
+                               contract_symbol=PUT, opened_at=OPENED),
+                 "positions": [[PUT, -1]]},
 }
+# docs/drills/RECOVERY_DRILL_B.md step 5d, verbatim
+DOC_PUT_EXPR = ("p[0]['symbol'] if len(p) == 1 and p[0]['qty'] == -1 and not f['open_orders'] "
+                "and re.fullmatch('[A-Z]{1,6}[0-9]{6}P[0-9]{8}', p[0]['symbol']) else ''")
+DOC_LAST_PUT_SQL = ("SELECT symbol FROM orders WHERE side = 'sell' AND "
+                    "substr(symbol, -9, 1) = 'P' ORDER BY rowid DESC LIMIT 1;")
+DOC_OPENED_SQL = "SELECT ts FROM orders WHERE symbol = '{C}' AND side = 'sell' ORDER BY rowid DESC LIMIT 1;"
 
 t = fp.trs.T()
 
@@ -147,6 +167,11 @@ def seed(stage):
         fs.write_state(s, d / "state.json")
         conn = fs.journal_connect(d / "journal.db")
         fs.record_run(conn, fs.new_run_id(), f"live:noop:{stage} stable")
+        if stage == "CSP_OPEN":  # place_csp's intent row, then the submitted row
+            rid = fs.new_run_id()
+            for status in (None, "accepted"):
+                fs.record_order(conn, rid, PUT, "sell", 1, 0.5, status, ts=OPENED,
+                                client_order_id="coid-csp", broker_order_id=status and "oid-1")
         conn.close()
     finally:
         fs.pin_now(None)
@@ -177,6 +202,49 @@ def jq_edit(d, backup_state):
     os.replace(tmp, d / "state.json")
 
 
+def csp_edit(d, bk):
+    """The doc's step 5d CSP_OPEN edit. C from the broker (the doc's python
+    expression, through read_broker_financials and the FakeBroker), T = C
+    minus its 15-char OCC tail, P / O from read-only journal queries; the
+    doc's checks; jq's four fields to a temp file in the same dir, the
+    original mode, then mv. Returns (values, refused reason or None)."""
+    def broker_put():
+        f = fs.read_broker_financials()
+        p = f["positions"]
+        return eval(DOC_PUT_EXPR, {"re": re}, {"f": f, "p": p})
+    C, _, _, calls, _ = engine(d, broker_put)
+    T = C[:-15] if len(C) >= 15 else ""
+    ro = sqlite3.connect((d / "journal.db").resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        P = (ro.execute(DOC_LAST_PUT_SQL).fetchone() or [""])[0]
+        O = (ro.execute(DOC_OPENED_SQL.format(C=C)).fetchone() or [""])[0]
+    finally:
+        ro.close()
+    copy = json.loads((bk / "state.json").read_text())["wheel"]
+    today_et = _et_yymmdd(CLOCK)  # the doc: TZ=America/New_York date +%y%m%d
+    vals = {"C": C, "T": T, "P": P, "O": O, "today_et": today_et, "calls": calls}
+    for ok, why in ((C != "", "no put"), (T != "", "no ticker"), (O != "", "no opened_at"),
+                    (C == P, "broker put != last put"),
+                    (C == copy["contract_symbol"], "put != copy"),
+                    (T == copy["ticker"], "ticker != copy"),
+                    (today_et < C[-15:-9], "on or after expiry")):
+        if not ok:
+            return vals, why
+    s = json.loads((d / "state.json").read_text())
+    s["wheel"]["stage"], s["wheel"]["ticker"] = "CSP_OPEN", T
+    s["wheel"]["contract_symbol"], s["wheel"]["opened_at"] = C, O
+    tmp = d / "state.json.drill.tmp"
+    tmp.write_text(json.dumps(s, indent=2) + "\n")
+    shutil.copymode(d / "state.json", tmp)
+    os.replace(tmp, d / "state.json")
+    return vals, None
+
+
+def _et_yymmdd(instant):
+    from zoneinfo import ZoneInfo
+    return instant.astimezone(ZoneInfo("America/New_York")).strftime("%y%m%d")
+
+
 def expect_noop(tag, d, stage, res, out, calls, rows, scan):
     st = json.loads((d / "state.json").read_text())
     outcome = f"dryrun:noop:{stage} stable"
@@ -186,7 +254,13 @@ def expect_noop(tag, d, stage, res, out, calls, rows, scan):
     t.ok(st["last_run"]["outcome"] == outcome, f"{tag} last_run {st['last_run']!r}")
     t.ok(f"RUN OK  stage={stage}  action=noop:{stage} stable  state: {d / 'state.json'}" in out,
          f"{tag} RUN OK line {out!r}")
-    t.ok(f"SCAN {scan}" in out, f"{tag} scan line {out!r}")
+    if scan is None:  # CSP_OPEN: no scan, the RUN OK line is the last stdout line
+        t.ok("SCAN " not in out and not (d / "scans.log").exists()
+             and out.splitlines()[-1:] == [
+                 f"RUN OK  stage={stage}  action=noop:{stage} stable  state: {d / 'state.json'}"],
+             f"{tag} no-scan stdout {out!r}")
+    else:
+        t.ok(f"SCAN {scan}" in out, f"{tag} scan line {out!r}")
     t.ok("submit_order" not in calls and calls.count("get_clock") == 1,
          f"{tag} broker calls {calls!r}")
     return st
@@ -248,10 +322,19 @@ def drill(stage):
              f"{tag} init money {st!r}")
         if stage == "HOLDING":
             jq_edit(d, backup)
+        if stage == "CSP_OPEN":
+            vals, refused = csp_edit(d, bk)
+            t.ok(refused is None, f"{tag} 5d refused: {refused} {vals!r}")
+            t.ok((vals["C"], vals["T"], vals["P"], vals["O"]) == (PUT, "BAC", PUT, OPENED),
+                 f"{tag} 5d values {vals!r}")
+            t.ok(vals["calls"] == ["get_account"], f"{tag} 5d broker calls {vals['calls']!r}")
+            w = json.loads(state_p.read_text())["wheel"]
+            t.ok(w == dict(FRESH_WHEEL, stage="CSP_OPEN", ticker="BAC", contract_symbol=PUT,
+                           opened_at=OPENED), f"{tag} 5d wheel {w!r}")
 
         # 6. --dry-run must be noop:<STAGE>
         res, out, err, calls, rows = dry(d)
-        scan = "all_rejected" if stage == "FLAT" else "cc_all_rejected"
+        scan = {"FLAT": "all_rejected", "HOLDING": "cc_all_rejected"}.get(stage)
         st = expect_noop(tag, d, stage, res, out, calls, rows, scan)
         t.ok(st["wheel"] == backup["wheel"], f"{tag} rebuilt wheel {st['wheel']!r} != copy")
         t.ok(_sha(bk / "state.json") is not None and _sha(bk / "journal.db") is not None,
@@ -288,11 +371,47 @@ def rollback():
         shutil.rmtree(d.parent, ignore_errors=True)
 
 
+def csp_negative(kind):
+    """N1 contract_symbol wrong / N2 contract_symbol missing after the doc's
+    CSP_OPEN rebuild: the dry-run must NOT give noop:CSP_OPEN stable."""
+    tag = {"wrong": "N1", "missing": "N2"}[kind]
+    d = seed("CSP_OPEN")
+    state_p = d / "state.json"
+    try:
+        bk = d.parent / "drill-b-20261202T200000Z"
+        bk.mkdir()
+        shutil.copy2(state_p, bk / "state.json")
+        state_p.unlink()
+        init(d)
+        vals, refused = csp_edit(d, bk)
+        t.ok(refused is None, f"{tag} 5d refused: {refused} {vals!r}")
+        s = json.loads(state_p.read_text())
+        if kind == "wrong":
+            s["wheel"]["contract_symbol"] = "BAC261218P00046000"  # strike 46, not the broker's 47
+        else:
+            del s["wheel"]["contract_symbol"]
+        state_p.write_text(json.dumps(s, indent=2) + "\n")
+        before = state_p.read_text()
+        res, out, err, calls, rows = dry(d)
+        st = json.loads(state_p.read_text())
+        halt = f"dryrun:HALT:snapshot unexpected position {PUT} qty -1"
+        print(f"{tag} contract_symbol {kind}: exit={res!r} runs={rows['runs']!r}")
+        t.ok(rows["runs"] != ["dryrun:noop:CSP_OPEN stable"] and "noop:CSP_OPEN" not in out,
+             f"{tag} gave the noop {rows['runs']!r}")
+        t.ok(res == 4 and rows["runs"] == [halt], f"{tag} rc={res!r} runs={rows['runs']!r}")
+        t.ok(st["wheel"] == json.loads(before)["wheel"] and st["last_run"]["outcome"] == halt,
+             f"{tag} wheel changed or last_run {st['last_run']!r}")
+        t.ok("submit_order" not in calls, f"{tag} broker calls {calls!r}")
+    finally:
+        shutil.rmtree(d.parent, ignore_errors=True)
+
+
 def main():
     before = (_sha(_REAL_STATE), _sha(_REAL_JOURNAL),
               sorted(os.listdir(_REAL_SCANS)) if _REAL_SCANS.exists() else None)
     scenarios = 0
-    for fn, arg in ((drill, "FLAT"), (drill, "HOLDING"), (rollback, None)):
+    for fn, arg in ((drill, "FLAT"), (drill, "HOLDING"), (rollback, None),
+                    (drill, "CSP_OPEN"), (csp_negative, "wrong"), (csp_negative, "missing")):
         scenarios += 1
         try:
             fn(arg) if arg else fn()
@@ -308,7 +427,8 @@ def main():
             print("  " + f)
         print(f"FAIL: {len(t.failures)} failed of {t.n} assertions")
         return 1
-    print(f"PASS: test_recovery_drill {scenarios} scenarios (FLAT HOLDING rollback), "
+    print(f"PASS: test_recovery_drill {scenarios} scenarios (FLAT HOLDING rollback "
+          f"CSP_OPEN N1-wrong N2-missing), "
           f"{t.n} assertions")
     return 0
 
