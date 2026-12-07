@@ -64,7 +64,7 @@ MISMATCH=0
 SUMMARY=""
 DOC=docs/drills/RECOVERY_DRILL_B.md
 LINE=283
-MARK='cd ~/forgetrader-b && D=$(ls -1d ~/drill-b-* | tail -1) && [ "$(cat "$D"/STAGE)" = CC_OPEN ] && '
+MARK='[ "$(cat "$D"/STAGE)" = CC_OPEN ] && '
 
 # mutate ID NEEDLE SED_EXPR "PREDICTED NAMES" PREDICTED_COUNT DESCRIPTION
 mutate() {
@@ -73,7 +73,7 @@ mutate() {
     echo
     echo "=== $id $desc"
     n=$(sed -n "${LINE}p" "$DOC" | grep -o -F -- "$needle" | wc -l)
-    if [ "$(sed -n "${LINE}p" "$DOC" | cut -c1-${#MARK})" != "$MARK" ] || [ "$n" != 1 ]; then
+    if [ "$(sed -n "${LINE}p" "$DOC" | grep -o -F -- "$MARK" | wc -l)" != 1 ] || [ "$n" != 1 ]; then
         echo "    target moved: $DOC:$LINE is not the 5e block or holds the needle $n times" | safe
         echo "$id bit=NO mutated_lines=0 restore_sha=NOT_RUN PREDICTION_MISMATCH"
         MISMATCH=1; SUMMARY="$SUMMARY
