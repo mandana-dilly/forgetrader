@@ -59,8 +59,8 @@ behaviour, UNVERIFIED on this host). INSTRUCTIONS step 1 names
 cd ~/forgetrader-b && D=~/drill-b-$(date -u +%Y%m%dT%H%M%SZ) && mkdir "$D" && cp -p state.json journal.db "$D"/ && jq -r '.wheel.stage' "$D"/state.json >| "$D"/STAGE && sha256sum state.json journal.db && (cd "$D" && sha256sum state.json journal.db) && cat "$D"/STAGE && echo "drill dir $D"
 ```
 
-Expect: two pairs of identical sha256 lines (live file vs copy), the stage (`FLAT` or
-`HOLDING`), the drill dir path. Nothing writes journal.db while the timer is stopped, so the
+Expect: two pairs of identical sha256 lines (live file vs copy), the stage (`FLAT`,
+`HOLDING` or `CSP_OPEN`), the drill dir path. Nothing writes journal.db while the timer is stopped, so the
 copy is consistent. Every later block finds the copy with `ls -1d ~/drill-b-* | tail -1`.
 
 ## Step 3: delete state.json
@@ -115,6 +115,15 @@ cd ~/forgetrader-b && .venv/bin/python -c "import forgetrader_state as fs, json;
 Expect (keys from forgetrader_state.py:779-798): `"open_orders": []` in both cases, and
 - FLAT: `"positions": []`
 - HOLDING: `"positions"` one entry with `"symbol": "BAC"`, `"qty": 100`.
+- CSP_OPEN: `"positions"` one entry, the short put: `"symbol": "TICKERyymmddP........"`,
+  `"qty": -1`.
+
+`qty` prints as a JSON number (`-1`, `100`), never quoted: the SDK's position qty is a
+string, and read_broker_financials converts it with `_safe_int` = `int(float(qty))`
+(forgetrader_state.py:421-425, 782, at base 3ec35ed1c0100fd1e985cad30cd91ccd8a41c506); the
+engine's snapshot check refuses any qty that is not an int (forgetrader_state.py:677-678). A
+quoted `"-1"` means the code running in `~/forgetrader-b` is not the reviewed code: stop,
+Rollback.
 
 Map it with runbook step 5 (docs/INSTRUCTIONS.md:211): nothing -> FLAT; 100 shares, no call ->
 HOLDING. The mapped stage must equal the STAGE file printed last. Anything else: Rollback.
@@ -159,9 +168,10 @@ Rollback. A whole-number basis may print as `48` or `48.0`; both pass the basis 
 
 ### 5d: CSP_OPEN only, set the wheel from broker and journal (brief drill-csp-1202)
 
-File:line in 5d is at base 485c63fdd056e78672ba9d02eb6084d4cdcc6473. At CSP_OPEN step 2
+File:line in 5d is at base 3ec35ed1c0100fd1e985cad30cd91ccd8a41c506 (no .py file changed since
+485c63fdd056e78672ba9d02eb6084d4cdcc6473; brief drill-qty-1203 re-checked them). At CSP_OPEN step 2
 prints `CSP_OPEN` as the stage, and step 5a shows `"open_orders": []` and `"positions"` one
-entry: the short put, `"qty": -1`, no shares. Map it: a short put and no shares is CSP_OPEN
+entry: the short put, `"qty": -1` (a JSON number, see 5a), no shares. Map it: a short put and no shares is CSP_OPEN
 (the only noop at CSP_OPEN, forgetrader_state.py:295-299). 5b runs unchanged (FLAT state with
 the put in `positions`); this block then sets the wheel.
 
@@ -183,12 +193,16 @@ so the values the block sets and where each comes from:
 - `stage` = `CSP_OPEN`; `cost_basis`, `intent`, `strike`, `expiry`, `client_order_id` stay
   `null` from 5b (submit.py:90-91, forgetrader_state.py:206-207, 454-464).
 
+The put check compares `float(p[0]['qty']) == -1`, the engine's own conversion
+(`_safe_int` is `int(float(qty))`, forgetrader_state.py:421-425, 782), so it holds whether
+qty reaches the expression as the int read_broker_financials returns or as the SDK's string.
+
 The block prints every value first, then refuses unless the broker's put equals the last put
 B sold in its journal, ticker and put equal the copy's, and today (ET) is before the put's
 expiry date. Only then the jq write to a temp file in the same dir, `chmod --reference`, `mv`.
 
 ```bash
-cd ~/forgetrader-b && D=$(ls -1d ~/drill-b-* | tail -1) && [ "$(cat "$D"/STAGE)" = CSP_OPEN ] && [ "$(jq -r '.wheel.stage' state.json)" = FLAT ] && C=$(.venv/bin/python -c "import re, forgetrader_state as fs; f=fs.read_broker_financials(); p=f['positions']; print(p[0]['symbol'] if len(p) == 1 and p[0]['qty'] == -1 and not f['open_orders'] and re.fullmatch('[A-Z]{1,6}[0-9]{6}P[0-9]{8}', p[0]['symbol']) else '')") && T=${C%???????????????} && P=$(sqlite3 -readonly journal.db "SELECT symbol FROM orders WHERE side = 'sell' AND substr(symbol, -9, 1) = 'P' ORDER BY rowid DESC LIMIT 1;") && O=$(sqlite3 -readonly journal.db "SELECT ts FROM orders WHERE symbol = '$C' AND side = 'sell' ORDER BY rowid DESC LIMIT 1;") && echo "broker put=$C ticker=$T last put=$P opened_at=$O today_et=$(TZ=America/New_York date +%y%m%d)" && [ -n "$C" ] && [ -n "$T" ] && [ -n "$O" ] && [ "$C" = "$P" ] && [ "$C" = "$(jq -r '.wheel.contract_symbol' "$D"/state.json)" ] && [ "$T" = "$(jq -r '.wheel.ticker' "$D"/state.json)" ] && [ "$(TZ=America/New_York date +%y%m%d)" \< "${C: -15:6}" ] && jq --arg c "$C" --arg t "$T" --arg o "$O" '.wheel.stage = "CSP_OPEN" | .wheel.ticker = $t | .wheel.contract_symbol = $c | .wheel.opened_at = $o' state.json >| state.json.drill.tmp && chmod --reference=state.json state.json.drill.tmp && mv state.json.drill.tmp state.json && jq '.wheel' state.json
+cd ~/forgetrader-b && D=$(ls -1d ~/drill-b-* | tail -1) && [ "$(cat "$D"/STAGE)" = CSP_OPEN ] && [ "$(jq -r '.wheel.stage' state.json)" = FLAT ] && C=$(.venv/bin/python -c "import re, forgetrader_state as fs; f=fs.read_broker_financials(); p=f['positions']; print(p[0]['symbol'] if len(p) == 1 and float(p[0]['qty']) == -1 and not f['open_orders'] and re.fullmatch('[A-Z]{1,6}[0-9]{6}P[0-9]{8}', p[0]['symbol']) else '')") && T=${C%???????????????} && P=$(sqlite3 -readonly journal.db "SELECT symbol FROM orders WHERE side = 'sell' AND substr(symbol, -9, 1) = 'P' ORDER BY rowid DESC LIMIT 1;") && O=$(sqlite3 -readonly journal.db "SELECT ts FROM orders WHERE symbol = '$C' AND side = 'sell' ORDER BY rowid DESC LIMIT 1;") && echo "broker put=$C ticker=$T last put=$P opened_at=$O today_et=$(TZ=America/New_York date +%y%m%d)" && [ -n "$C" ] && [ -n "$T" ] && [ -n "$O" ] && [ "$C" = "$P" ] && [ "$C" = "$(jq -r '.wheel.contract_symbol' "$D"/state.json)" ] && [ "$T" = "$(jq -r '.wheel.ticker' "$D"/state.json)" ] && [ "$(TZ=America/New_York date +%y%m%d)" \< "${C: -15:6}" ] && jq --arg c "$C" --arg t "$T" --arg o "$O" '.wheel.stage = "CSP_OPEN" | .wheel.ticker = $t | .wheel.contract_symbol = $c | .wheel.opened_at = $o' state.json >| state.json.drill.tmp && chmod --reference=state.json state.json.drill.tmp && mv state.json.drill.tmp state.json && jq '.wheel' state.json
 ```
 
 Expect: the `broker put=TICKERyymmddP........ ticker=TICKER last put=` (the same symbol)
@@ -219,6 +233,8 @@ Expect: exit 0 and, as the last stdout lines (run.py:399-400, 478-479, 522-523):
 - HOLDING: `SCAN propose_cc`, `SCAN cc_rejected:REASON` or `SCAN cc_all_rejected`, a detail
   line, then
   `RUN OK  stage=HOLDING  action=noop:HOLDING stable  state: /home/forge/forgetrader-b/state.json`
+- CSP_OPEN: no scan; the RUN OK line alone (see 5d)
+  `RUN OK  stage=CSP_OPEN  action=noop:CSP_OPEN stable  state: /home/forge/forgetrader-b/state.json`
 
 A dry-run never submits (run.py:192-193, 403, 482). Any `HALT` = the rebuilt state is wrong
 (runbook step 7, docs/INSTRUCTIONS.md:213): Rollback, never force past it.
@@ -227,7 +243,8 @@ A dry-run never submits (run.py:192-193, 403, 482). Any `HALT` = the rebuilt sta
 cd ~/forgetrader-b && D=$(ls -1d ~/drill-b-* | tail -1) && jq -r '.last_run.outcome' state.json && diff <(jq -S '.wheel' "$D"/state.json) <(jq -S '.wheel' state.json) && echo WHEEL_MATCHES_COPY
 ```
 
-Expect: `dryrun:noop:FLAT stable` or `dryrun:noop:HOLDING stable` (run.py:360, 517), then
+Expect: `dryrun:noop:FLAT stable`, `dryrun:noop:HOLDING stable` or
+`dryrun:noop:CSP_OPEN stable` (run.py:360, 517), then
 `WHEEL_MATCHES_COPY` (the rebuild reproduced the wheel the engine had written). This is the
 funding-5 pass line.
 
@@ -275,7 +292,9 @@ copy. Rollback case: a rebuild left at FLAT while the broker holds 100 BAC HALTs
 
 CSP_OPEN (brief drill-csp-1202): seeded with the short put `BAC261218P00047000` (no shares,
 clock 2 Dec) and place_csp's two `orders` rows; the same steps 2-5b, then step 5d's values
-taken by its own python expression through the FakeBroker and its own SQL on a read-only
+taken by the `python -c` program and the two `sqlite3` queries extracted from the 5d block
+of this file at test time (no copy in the test, brief drill-qty-1203), the program run
+through the FakeBroker (which hands qty over as the SDK's string) and the SQL on a read-only
 journal connection, the doc's checks, the four-field write with the mode kept; the dry-run
 exits 0 with `dryrun:noop:CSP_OPEN stable`, the RUN OK line last, no scan, one clock read and
 no submit; the rebuilt wheel equals the copy. Negatives, same rebuild then `contract_symbol`

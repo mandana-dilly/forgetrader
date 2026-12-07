@@ -32,8 +32,13 @@ Each drill, in order (steps numbered as in the doc):
      (snapshot, exit 4); restoring the copy makes the dry-run noop again
 
 CSP_OPEN (doc step 5d): the values come from the FakeBroker through the
-doc's own read_broker_financials expression and from read-only journal
-queries with the doc's SQL, never from the copy; the copy is only compared.
+doc's own `python -c` program and from read-only journal queries with the
+doc's SQL, never from the copy; the copy is only compared. Program, SQL and
+the OCC tail length are EXTRACTED from the 5d bash block of
+docs/drills/RECOVERY_DRILL_B.md at run time (brief drill-qty-1203): the test
+holds no copy, so doc and test cannot drift. The FakeBroker hands qty over as
+the SDK's string ('-1'); read_broker_financials converts it with _safe_int
+(forgetrader_state.py:421-425, 782). The CSP_OPEN drill prints both types.
 N1 / N2: the same rebuild with contract_symbol wrong / missing must NOT give
 noop:CSP_OPEN stable (observed: HALT:snapshot unexpected position, exit 4).
 """
@@ -88,14 +93,37 @@ STAGES = {
                                contract_symbol=PUT, opened_at=OPENED),
                  "positions": [[PUT, -1]]},
 }
-# docs/drills/RECOVERY_DRILL_B.md step 5d, verbatim
-DOC_PUT_EXPR = ("p[0]['symbol'] if len(p) == 1 and p[0]['qty'] == -1 and not f['open_orders'] "
-                "and re.fullmatch('[A-Z]{1,6}[0-9]{6}P[0-9]{8}', p[0]['symbol']) else ''")
-DOC_LAST_PUT_SQL = ("SELECT symbol FROM orders WHERE side = 'sell' AND "
-                    "substr(symbol, -9, 1) = 'P' ORDER BY rowid DESC LIMIT 1;")
-DOC_OPENED_SQL = "SELECT ts FROM orders WHERE symbol = '{C}' AND side = 'sell' ORDER BY rowid DESC LIMIT 1;"
+DOC = Path(ROOT) / "docs" / "drills" / "RECOVERY_DRILL_B.md"
 
 t = fp.trs.T()
+
+
+def doc_5d():
+    """Extract step 5d's pieces from the doc's one bash block under '### 5d:'.
+    Returns {"prog", "last_put_sql", "opened_sql", "tail"}; raises ValueError
+    naming the piece not found exactly once. Inside bash double quotes the
+    program and SQL pass literally only without $, backtick and backslash;
+    the only expansion allowed is the opened_at SQL's one $C."""
+    text = DOC.read_text()
+    sec = re.findall(r"^### 5d:.*?(?=^##)", text, re.S | re.M)
+    if len(sec) != 1:
+        raise ValueError(f"doc 5d sections: {len(sec)}")
+    blocks = re.findall(r"^```bash\n(.*?)\n```", sec[0], re.S | re.M)
+    if len(blocks) != 1:
+        raise ValueError(f"doc 5d bash blocks: {len(blocks)}")
+    b = blocks[0]
+    progs = re.findall(r'C=\$\(\.venv/bin/python -c "([^"]*)"\)', b)
+    sqls = re.findall(r'\$\(sqlite3 -readonly journal\.db "([^"]*)"\)', b)
+    tails = re.findall(r"T=\$\{C%(\?+)\}", b)
+    if len(progs) != 1 or len(sqls) != 2 or len(tails) != 1:
+        raise ValueError(f"doc 5d pieces: python {len(progs)} sqlite3 {len(sqls)} tail {len(tails)}")
+    for piece in (progs[0], sqls[0], sqls[1].replace("$C", "", 1)):
+        if any(ch in piece for ch in "$`\\"):
+            raise ValueError(f"doc 5d piece has a shell expansion: {piece!r}")
+    if sqls[1].count("$C") != 1:
+        raise ValueError(f"doc 5d opened_at SQL without one $C: {sqls[1]!r}")
+    return {"prog": progs[0], "last_put_sql": sqls[0], "opened_sql": sqls[1],
+            "tail": len(tails[0])}
 
 
 def _sha(p):
@@ -203,21 +231,26 @@ def jq_edit(d, backup_state):
 
 
 def csp_edit(d, bk):
-    """The doc's step 5d CSP_OPEN edit. C from the broker (the doc's python
-    expression, through read_broker_financials and the FakeBroker), T = C
-    minus its 15-char OCC tail, P / O from read-only journal queries; the
-    doc's checks; jq's four fields to a temp file in the same dir, the
-    original mode, then mv. Returns (values, refused reason or None)."""
+    """The doc's step 5d CSP_OPEN edit, pieces extracted from the doc. C =
+    stdout of the doc's `python -c` program (through read_broker_financials
+    and the FakeBroker), trailing newlines stripped as $( ) strips them; T =
+    C minus the doc's ${C%???...} tail (bash: unchanged when C is shorter);
+    P / O from the doc's two SQL strings on a read-only journal connection,
+    $C substituted as bash does; the doc's checks; jq's four fields to a
+    temp file in the same dir, the original mode, then mv. Returns (values,
+    refused reason or None)."""
+    doc = doc_5d()
+
     def broker_put():
-        f = fs.read_broker_financials()
-        p = f["positions"]
-        return eval(DOC_PUT_EXPR, {"re": re}, {"f": f, "p": p})
-    C, _, _, calls, _ = engine(d, broker_put)
-    T = C[:-15] if len(C) >= 15 else ""
+        exec(doc["prog"], {"__name__": "drill_5d"})
+    _, out, _, calls, _ = engine(d, broker_put)
+    C = out.rstrip("\n")
+    n = doc["tail"]
+    T = C[:-n] if len(C) >= n else C
     ro = sqlite3.connect((d / "journal.db").resolve().as_uri() + "?mode=ro", uri=True)
     try:
-        P = (ro.execute(DOC_LAST_PUT_SQL).fetchone() or [""])[0]
-        O = (ro.execute(DOC_OPENED_SQL.format(C=C)).fetchone() or [""])[0]
+        P = (ro.execute(doc["last_put_sql"]).fetchone() or [""])[0]
+        O = (ro.execute(doc["opened_sql"].replace("$C", C)).fetchone() or [""])[0]
     finally:
         ro.close()
     copy = json.loads((bk / "state.json").read_text())["wheel"]
@@ -323,6 +356,11 @@ def drill(stage):
         if stage == "HOLDING":
             jq_edit(d, backup)
         if stage == "CSP_OPEN":
+            seen, _, _, _, _ = engine(d, lambda: (
+                CountingBroker().get_all_positions()[0].qty,
+                fs.read_broker_financials()["positions"][0]["qty"]))
+            print(f"{tag} qty: fake broker hands {seen[0]!r} ({type(seen[0]).__name__}), "
+                  f"read_broker_financials returns {seen[1]!r} ({type(seen[1]).__name__})")
             vals, refused = csp_edit(d, bk)
             t.ok(refused is None, f"{tag} 5d refused: {refused} {vals!r}")
             t.ok((vals["C"], vals["T"], vals["P"], vals["O"]) == (PUT, "BAC", PUT, OPENED),
@@ -407,6 +445,13 @@ def csp_negative(kind):
 
 
 def main():
+    try:
+        doc = doc_5d()
+        print(f"doc 5d python: {doc['prog']}")
+        print(f"doc 5d sql: {doc['last_put_sql']} | {doc['opened_sql']} | tail {doc['tail']}")
+        t.ok(doc["tail"] == 15, f"doc 5d OCC tail {doc['tail']} != 15")
+    except ValueError as e:
+        t.ok(False, f"doc 5d extraction: {e}")
     before = (_sha(_REAL_STATE), _sha(_REAL_JOURNAL),
               sorted(os.listdir(_REAL_SCANS)) if _REAL_SCANS.exists() else None)
     scenarios = 0
