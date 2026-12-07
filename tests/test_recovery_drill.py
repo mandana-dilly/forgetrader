@@ -41,7 +41,31 @@ the SDK's string ('-1'); read_broker_financials converts it with _safe_int
 (forgetrader_state.py:421-425, 782). The CSP_OPEN drill prints both types.
 N1 / N2: the same rebuild with contract_symbol wrong / missing must NOT give
 noop:CSP_OPEN stable (observed: HALT:snapshot unexpected position, exit 4).
+
+CC_OPEN (doc step 5e, brief drill-cc-1208): the WHOLE 5e bash block is
+extracted from the doc and run by bash (never -x) in the tempdir: HOME is the
+tempdir's parent (so ~/forgetrader-b and ~/drill-b-* resolve there), the
+account dir's .venv/bin/python is a shim that runs the doc's -c program in
+this file's --py-shim child against the FakeBroker (fp.engine_env), and
+`date` is a PATH shim that answers only TZ=America/New_York date +%y%m%d with
+the pinned fixture date (never the real clock). jq, sqlite3 and awk are the
+host's. So the doc's own checks decide, and a doc mutation bites here.
+  D-CC_OPEN  100 BAC + short call BAC261218C00050000, clock 9 Dec, copy basis
+             48.0 = last put BAC261204P00048000's strike: 5e writes the
+             five-field wheel (mode kept), dry-run noop:CC_OPEN stable, wheel
+             equals the copy
+  N3  rebuild, then contract_symbol wrong: HALT:snapshot unexpected position
+      CALL qty -1, exit 4
+  N4  copy's cost_basis 47.0 (last put strike 48): 5e refuses, nothing written
+  N5  rebuild, then cost_basis 46.0 written past 5e: the ENGINE gives
+      noop:CC_OPEN stable (nothing compares cost_basis at CC_OPEN), keeps 46.0;
+      at the call's expiry with 100 shares it moves to HOLDING with 46.0
+  N5n the same with cost_basis null: noop at CC_OPEN; at expiry
+      HALT:holding_basis_invalid cost_basis=None, exit 4
+  N6  broker holds the call and 0 shares: 5e refuses (shares=NONE)
+  N7  today ET is the call's expiry date: 5e refuses
 """
+import subprocess
 import contextlib
 import hashlib
 import io
@@ -93,6 +117,15 @@ STAGES = {
                                contract_symbol=PUT, opened_at=OPENED),
                  "positions": [[PUT, -1]]},
 }
+CC_CLOCK = datetime(2026, 12, 9, 20, 0, tzinfo=UTC)  # Wed 9 Dec 15:00 ET, after CC_PENDING 8 Dec
+CALL = "BAC261218C00050000"  # expiry 2026-12-18, strike 50
+LAST_PUT = "BAC261204P00048000"  # the assigned put: strike 48 = BASIS
+PUT_OPENED = "2026-11-30T15:00:00+00:00"
+CC_OPENED = "2026-12-08T15:00:00+00:00"  # place_cc's as_of_ts: opened_at and both orders ts
+CC_WHEEL = dict(FRESH_WHEEL, stage="CC_OPEN", ticker="BAC", cost_basis=BASIS,
+                contract_symbol=CALL, opened_at=CC_OPENED)
+STAGES["CC_OPEN"] = {"wheel": CC_WHEEL, "positions": [["BAC", 100], [CALL, -1]],
+                     "clock": CC_CLOCK}
 DOC = Path(ROOT) / "docs" / "drills" / "RECOVERY_DRILL_B.md"
 
 t = fp.trs.T()
@@ -184,13 +217,14 @@ def seed(stage):
     d = Path(tempfile.mkdtemp(prefix="recovery_drill_")) / "forgetrader-b"
     d.mkdir()
     spec = STAGES[stage]
-    fs.pin_now(CLOCK - timedelta(days=1))
+    clock = spec.get("clock", CLOCK)
+    fs.pin_now(clock - timedelta(days=1))
     try:
         s = fs.fresh_flat_state(**MONEY)
         s["wheel"] = dict(spec["wheel"])
         s["positions"] = [{"symbol": sym, "qty": q, "avg_entry_price": 1.0,
                            "market_value": 1.0} for sym, q in spec["positions"]]
-        s["last_run"] = {"ts": (CLOCK - timedelta(days=1)).isoformat(),
+        s["last_run"] = {"ts": (clock - timedelta(days=1)).isoformat(),
                          "outcome": f"live:noop:{stage} stable"}
         fs.write_state(s, d / "state.json")
         conn = fs.journal_connect(d / "journal.db")
@@ -200,11 +234,17 @@ def seed(stage):
             for status in (None, "accepted"):
                 fs.record_order(conn, rid, PUT, "sell", 1, 0.5, status, ts=OPENED,
                                 client_order_id="coid-csp", broker_order_id=status and "oid-1")
+        if stage == "CC_OPEN":  # the assigned put's two rows, then place_cc's two rows
+            for sym, ts, coid in ((LAST_PUT, PUT_OPENED, "coid-csp"), (CALL, CC_OPENED, "coid-cc")):
+                rid = fs.new_run_id()
+                for status in (None, "accepted"):
+                    fs.record_order(conn, rid, sym, "sell", 1, 0.5, status, ts=ts,
+                                    client_order_id=coid, broker_order_id=status and f"oid-{coid}")
         conn.close()
     finally:
         fs.pin_now(None)
     fp.broker_save(d / "broker.json", {
-        "clock_ts": CLOCK.isoformat(), "money": dict(MONEY),
+        "clock_ts": clock.isoformat(), "money": dict(MONEY),
         "positions": [list(p) for p in spec["positions"]], "orders": {},
         "submits": [], "submit_mode": "accept"})
     return d
@@ -278,6 +318,118 @@ def _et_yymmdd(instant):
     return instant.astimezone(ZoneInfo("America/New_York")).strftime("%y%m%d")
 
 
+def doc_5e():
+    """The one bash block under '### 5e:' of the doc, verbatim."""
+    sec = re.findall(r"^### 5e:.*?(?=^##)", DOC.read_text(), re.S | re.M)
+    if len(sec) != 1:
+        raise ValueError(f"doc 5e sections: {len(sec)}")
+    blocks = re.findall(r"^```bash\n(.*?)\n```", sec[0], re.S | re.M)
+    if len(blocks) != 1:
+        raise ValueError(f"doc 5e bash blocks: {len(blocks)}")
+    if not blocks[0].startswith("cd ~/forgetrader-b && "):
+        raise ValueError(f"doc 5e block does not start in ~/forgetrader-b: {blocks[0][:40]!r}")
+    return blocks[0]
+
+
+_DATE_SHIM = """#!/bin/sh
+if [ "$TZ" = America/New_York ] && [ "$#" = 1 ] && [ "$1" = +%y%m%d ] && [ -n "$DRILL_TODAY_ET" ]; then
+    echo "$DRILL_TODAY_ET"; exit 0
+fi
+echo "date shim: unexpected call TZ=$TZ $*" 1>&2; exit 97
+"""
+
+
+def py_shim(argv):
+    """Child: `.venv/bin/python -c PROG` as the doc runs it, cwd the account
+    dir; PROG runs inside fp.engine_env(cwd) with the counting broker. Broker
+    calls are appended to py_calls.log; the program's stdout is the output."""
+    if len(argv) != 2 or argv[0] != "-c":
+        print(f"py shim: unexpected argv {argv!r}", file=sys.stderr)
+        return 98
+    d = Path.cwd()
+    CountingBroker.CALLS = []
+    with fp.engine_env(d):
+        _alp_trading.TradingClient = CountingBroker
+        try:
+            exec(argv[1], {"__name__": "drill_5e"})
+        finally:
+            fp._log(d / "py_calls.log", json.dumps(CountingBroker.CALLS))
+    return 0
+
+
+def run_5e(d, today_et):
+    """Run the doc's 5e block with bash in d's tempdir. Returns (rc, stdout,
+    stderr, broker calls of the python program or None if it never ran)."""
+    base = d.parent
+    (base / "bin").mkdir(exist_ok=True)
+    (base / "bin" / "date").write_text(_DATE_SHIM)
+    (base / "bin" / "date").chmod(0o755)
+    venv = d / ".venv" / "bin"
+    venv.mkdir(parents=True, exist_ok=True)
+    (venv / "python").write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{os.path.abspath(__file__)}" --py-shim "$@"\n')
+    (venv / "python").chmod(0o755)
+    (d / "py_calls.log").unlink(missing_ok=True)
+    env = {"HOME": str(base), "PATH": f"{base / 'bin'}:/usr/bin:/bin", "LANG": "C",
+           "DRILL_TODAY_ET": today_et, "FORGE_INSTANCE": "b"}
+    r = subprocess.run(["bash", "-c", doc_5e()], cwd=str(base), env=env,
+                       capture_output=True, text=True, timeout=120)
+    calls = fp._lines(d / "py_calls.log")
+    return r.returncode, r.stdout, r.stderr, (json.loads(calls[-1]) if calls else None)
+
+
+def cc_line(call=CALL, shares="100", basis="48.0", today=None):
+    return (f"broker call={call} shares={shares} ticker=BAC last put={LAST_PUT} strike=48.00 "
+            f"copy cost_basis={basis} opened_at={CC_OPENED if call == CALL else ''} "
+            f"today_et={today or _et_yymmdd(CC_CLOCK)} expiry=261218")
+
+
+def expect_5e_written(tag, d, rc, out, err, calls, mode0):
+    """5e passed: the print line, then the wheel jq printed equals the file's,
+    the five fields set, mode kept, no temp file, one account read."""
+    st_p = d / "state.json"
+    w = json.loads(st_p.read_text())["wheel"]
+    t.ok(rc == 0 and err == "", f"{tag} 5e rc={rc!r} err={err!r} out={out!r}")
+    t.ok(out.splitlines()[:1] == [cc_line()], f"{tag} 5e print line {out.splitlines()[:1]!r}")
+    try:
+        printed = json.loads("\n".join(out.splitlines()[1:]))
+    except ValueError:
+        printed = None
+    t.ok(printed == w == CC_WHEEL, f"{tag} 5e wheel printed={printed!r} file={w!r}")
+    t.ok(st_p.stat().st_mode == mode0 and not (d / "state.json.drill.tmp").exists(),
+         f"{tag} 5e mode {oct(st_p.stat().st_mode)} != {oct(mode0)} or temp file left")
+    t.ok(calls == ["get_account"], f"{tag} 5e broker calls {calls!r}")
+
+
+def cc_prepare(tag, broker_positions=None):
+    """seed CC_OPEN, step 2 copy (+ STAGE), step 3 delete, 5b --init. The
+    broker's positions are replaced before --init when given. Returns (d, bk)."""
+    d = seed("CC_OPEN")
+    bk = d.parent / "drill-b-20261209T200000Z"
+    bk.mkdir()
+    shutil.copy2(d / "state.json", bk / "state.json")
+    shutil.copy2(d / "journal.db", bk / "journal.db")
+    (bk / "STAGE").write_text("CC_OPEN\n")
+    (d / "state.json").unlink()
+    if broker_positions is not None:
+        b = fp.broker_load(d / "broker.json")
+        b["positions"] = broker_positions
+        fp.broker_save(d / "broker.json", b)
+    res, _, err, _, _ = init(d)
+    t.ok(res == 0, f"{tag} init exit {res!r} err={err!r}")
+    return d, bk
+
+
+def set_wheel(d, **kw):
+    """A hand write past the doc's checks: temp file in the same dir, mv."""
+    s = json.loads((d / "state.json").read_text())
+    s["wheel"].update(kw)
+    tmp = d / "state.json.hand.tmp"
+    tmp.write_text(json.dumps(s, indent=2) + "\n")
+    shutil.copymode(d / "state.json", tmp)
+    os.replace(tmp, d / "state.json")
+
+
 def expect_noop(tag, d, stage, res, out, calls, rows, scan):
     st = json.loads((d / "state.json").read_text())
     outcome = f"dryrun:noop:{stage} stable"
@@ -309,6 +461,7 @@ def drill(stage):
         bk.mkdir()
         shutil.copy2(state_p, bk / "state.json")
         shutil.copy2(journal_p, bk / "journal.db")
+        (bk / "STAGE").write_text(stage + "\n")  # jq -r '.wheel.stage' of the copy
         t.ok(_sha(bk / "state.json") == _sha(state_p) and _sha(bk / "journal.db") == _sha(journal_p),
              f"{tag} copies differ")
         backup = json.loads((bk / "state.json").read_text())
@@ -369,10 +522,15 @@ def drill(stage):
             w = json.loads(state_p.read_text())["wheel"]
             t.ok(w == dict(FRESH_WHEEL, stage="CSP_OPEN", ticker="BAC", contract_symbol=PUT,
                            opened_at=OPENED), f"{tag} 5d wheel {w!r}")
+        if stage == "CC_OPEN":
+            mode0 = state_p.stat().st_mode
+            rc, out, err, pcalls = run_5e(d, _et_yymmdd(CC_CLOCK))
+            print(f"{tag} 5e stdout first line: {out.splitlines()[:1]!r}")
+            expect_5e_written(tag, d, rc, out, err, pcalls, mode0)
 
         # 6. --dry-run must be noop:<STAGE>
         res, out, err, calls, rows = dry(d)
-        scan = {"FLAT": "all_rejected", "HOLDING": "cc_all_rejected"}.get(stage)
+        scan = {"FLAT": "all_rejected", "HOLDING": "cc_all_rejected"}.get(stage)  # open stages: no scan
         st = expect_noop(tag, d, stage, res, out, calls, rows, scan)
         t.ok(st["wheel"] == backup["wheel"], f"{tag} rebuilt wheel {st['wheel']!r} != copy")
         t.ok(_sha(bk / "state.json") is not None and _sha(bk / "journal.db") is not None,
@@ -444,7 +602,109 @@ def csp_negative(kind):
         shutil.rmtree(d.parent, ignore_errors=True)
 
 
+def cc_wrong_call():
+    """N3: the doc's CC_OPEN rebuild, then contract_symbol wrong (a hand
+    write): the dry-run must HALT on the broker's call as unexpected."""
+    tag = "N3"
+    d, bk = cc_prepare(tag)
+    try:
+        mode0 = (d / "state.json").stat().st_mode
+        rc, out, err, calls = run_5e(d, _et_yymmdd(CC_CLOCK))
+        expect_5e_written(tag, d, rc, out, err, calls, mode0)
+        set_wheel(d, contract_symbol="BAC261218C00052000")  # strike 52, not the broker's 50
+        before = json.loads((d / "state.json").read_text())["wheel"]
+        res, out, err, calls, rows = dry(d)
+        st = json.loads((d / "state.json").read_text())
+        halt = f"dryrun:HALT:snapshot unexpected position {CALL} qty -1"
+        print(f"{tag} contract_symbol wrong: exit={res!r} runs={rows['runs']!r}")
+        t.ok(res == 4 and rows["runs"] == [halt] and "noop:CC_OPEN" not in out,
+             f"{tag} rc={res!r} runs={rows['runs']!r}")
+        t.ok(st["wheel"] == before and st["last_run"]["outcome"] == halt,
+             f"{tag} wheel changed or last_run {st['last_run']!r}")
+        t.ok("submit_order" not in calls, f"{tag} broker calls {calls!r}")
+    finally:
+        shutil.rmtree(d.parent, ignore_errors=True)
+
+
+def cc_refused(kind):
+    """N4 copy's cost_basis wrong / N6 0 shares at the broker / N7 today is
+    the call's expiry date: 5e must refuse and write nothing. The print line
+    shows every other value correct, so the refusing check is the named one."""
+    tag = {"basis": "N4", "no_shares": "N6", "expiry_day": "N7"}[kind]
+    today = "261218" if kind == "expiry_day" else _et_yymmdd(CC_CLOCK)
+    d, bk = cc_prepare(tag, [[CALL, -1]] if kind == "no_shares" else None)
+    try:
+        if kind == "basis":
+            c = json.loads((bk / "state.json").read_text())
+            c["wheel"]["cost_basis"] = 47.0  # the last put's strike is 48
+            (bk / "state.json").write_text(json.dumps(c, indent=2) + "\n")
+        sha0 = _sha(d / "state.json")
+        rc, out, err, calls = run_5e(d, today)
+        print(f"{tag} 5e {kind}: rc={rc!r} stdout={out!r}")
+        t.ok(rc == 1 and '"stage"' not in out, f"{tag} 5e not refused rc={rc!r} out={out!r} err={err!r}")
+        t.ok(_sha(d / "state.json") == sha0 and not (d / "state.json.drill.tmp").exists(),
+             f"{tag} 5e wrote state.json {json.loads((d / 'state.json').read_text())['wheel']!r}")
+        want = {"basis": cc_line(basis="47.0"), "no_shares": cc_line(shares="NONE"),
+                "expiry_day": cc_line(today="261218")}[kind]
+        t.ok(out.splitlines()[:1] == [want] and calls == ["get_account"],
+             f"{tag} 5e print line {out.splitlines()[:1]!r} != {want!r} calls={calls!r}")
+    finally:
+        shutil.rmtree(d.parent, ignore_errors=True)
+
+
+def cc_basis_past_doc(kind):
+    """N5 / N5n: the doc's rebuild, then cost_basis 46.0 / null written past
+    5e's check. Records what the ENGINE does (predicted from recon, see
+    docs/prereg/DRILL_CC_1208.md): at CC_OPEN the dry-run is noop:CC_OPEN
+    stable and keeps the value; at the call's expiry (call gone, 100 shares,
+    clock 18 Dec 16:00 ET) 46.0 moves into HOLDING, null HALTs
+    holding_basis_invalid."""
+    tag = {"wrong": "N5", "null": "N5n"}[kind]
+    basis = {"wrong": 46.0, "null": None}[kind]
+    d, bk = cc_prepare(tag)
+    try:
+        mode0 = (d / "state.json").stat().st_mode
+        rc, out, err, calls = run_5e(d, _et_yymmdd(CC_CLOCK))
+        expect_5e_written(tag, d, rc, out, err, calls, mode0)
+        set_wheel(d, cost_basis=basis)
+        res, out, err, calls, rows = dry(d)
+        st = json.loads((d / "state.json").read_text())
+        print(f"{tag} cost_basis={basis!r} at CC_OPEN: exit={res!r} runs={rows['runs']!r} "
+              f"wheel cost_basis={st['wheel']['cost_basis']!r}")
+        expect_noop(tag, d, "CC_OPEN", res, out, calls, rows, None)
+        t.ok(st["wheel"] == dict(CC_WHEEL, cost_basis=basis),
+             f"{tag} engine changed the wheel {st['wheel']!r}")
+        t.ok(st["wheel"] != json.loads((bk / "state.json").read_text())["wheel"],
+             f"{tag} wheel equals the copy: WHEEL_MATCHES_COPY would not catch it")
+        b = fp.broker_load(d / "broker.json")  # the call expires worthless, shares kept
+        b["positions"] = [["BAC", 100]]
+        b["clock_ts"] = datetime(2026, 12, 18, 21, 0, tzinfo=UTC).isoformat()
+        fp.broker_save(d / "broker.json", b)
+        res, out, err, calls, rows = dry(d)
+        st = json.loads((d / "state.json").read_text())
+        print(f"{tag} cost_basis={basis!r} at expiry: exit={res!r} runs={rows['runs']!r} "
+              f"wheel={st['wheel']!r}")
+        if kind == "wrong":
+            t.ok(res == 0 and rows["runs"] == ["dryrun:CC_OPEN->HOLDING (cc_expired_worthless)"],
+                 f"{tag} expiry rc={res!r} runs={rows['runs']!r}")
+            t.ok(st["wheel"] == dict(FRESH_WHEEL, stage="HOLDING", ticker="BAC", cost_basis=46.0),
+                 f"{tag} expiry wheel {st['wheel']!r}")
+        else:
+            halt = "dryrun:HALT:holding_basis_invalid cost_basis=None"
+            t.ok(res == 4 and rows["runs"] == [halt], f"{tag} expiry rc={res!r} runs={rows['runs']!r}")
+            t.ok(st["wheel"] == dict(CC_WHEEL, cost_basis=None) and st["last_run"]["outcome"] == halt,
+                 f"{tag} expiry wheel {st['wheel']!r} last_run {st['last_run']!r}")
+        t.ok("submit_order" not in calls, f"{tag} broker calls {calls!r}")
+    finally:
+        shutil.rmtree(d.parent, ignore_errors=True)
+
+
 def main():
+    try:
+        b5e = doc_5e()
+        print(f"doc 5e block: {len(b5e)} chars, sha256 {hashlib.sha256(b5e.encode()).hexdigest()}")
+    except ValueError as e:
+        t.ok(False, f"doc 5e extraction: {e}")
     try:
         doc = doc_5d()
         print(f"doc 5d python: {doc['prog']}")
@@ -456,7 +716,10 @@ def main():
               sorted(os.listdir(_REAL_SCANS)) if _REAL_SCANS.exists() else None)
     scenarios = 0
     for fn, arg in ((drill, "FLAT"), (drill, "HOLDING"), (rollback, None),
-                    (drill, "CSP_OPEN"), (csp_negative, "wrong"), (csp_negative, "missing")):
+                    (drill, "CSP_OPEN"), (csp_negative, "wrong"), (csp_negative, "missing"),
+                    (drill, "CC_OPEN"), (cc_wrong_call, None), (cc_refused, "basis"),
+                    (cc_basis_past_doc, "wrong"), (cc_basis_past_doc, "null"),
+                    (cc_refused, "no_shares"), (cc_refused, "expiry_day")):
         scenarios += 1
         try:
             fn(arg) if arg else fn()
@@ -473,10 +736,13 @@ def main():
         print(f"FAIL: {len(t.failures)} failed of {t.n} assertions")
         return 1
     print(f"PASS: test_recovery_drill {scenarios} scenarios (FLAT HOLDING rollback "
-          f"CSP_OPEN N1-wrong N2-missing), "
+          f"CSP_OPEN N1-wrong N2-missing CC_OPEN N3-wrong-call N4-basis N5-basis-past-doc "
+          f"N5n-null-basis N6-no-shares N7-expiry-day), "
           f"{t.n} assertions")
     return 0
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--py-shim"]:
+        sys.exit(py_shim(sys.argv[2:]))
     sys.exit(main())
