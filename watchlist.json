@@ -13,56 +13,56 @@
     {
       "ticker": "BAC",
       "added": "2026-11-09",
-      "earnings_date": "2027-01-01",
-      "earnings_source": "BOUND (D17): fye=1231, FY Q4 cannot report before 31 Dec 2026; latest 8-K item 2.02 filed 2026-10-14. https://data.sec.gov/submissions/CIK0000070858.json",
-      "earnings_stamped": "2026-11-09",
+      "earnings_date": "2027-01-15",
+      "earnings_source": "https://newsroom.bankofamerica.com/content/newsroom/press-releases/2026/03/bank-of-america-announces-fourth-quarter-2026-and-quarterly-2027.html",
+      "earnings_stamped": "2026-12-07",
       "own_100_note": "Willing to own 100 shares of BAC at strike if assigned; large-cap US bank.",
-      "review_by": "2026-12-10"
+      "review_by": "2027-01-04"
     },
     {
       "ticker": "CMCSA",
       "added": "2026-11-09",
       "earnings_date": "2027-01-01",
       "earnings_source": "BOUND (D17): fye=1231, FY Q4 cannot report before 31 Dec 2026; latest 8-K item 2.02 filed 2026-10-22. https://data.sec.gov/submissions/CIK0001166691.json",
-      "earnings_stamped": "2026-11-09",
+      "earnings_stamped": "2026-12-07",
       "own_100_note": "Willing to own 100 shares of CMCSA at strike if assigned; cash-generative cable and media.",
-      "review_by": "2026-12-10"
+      "review_by": "2026-12-21"
     },
     {
       "ticker": "HAL",
       "added": "2026-11-09",
       "earnings_date": "2027-01-01",
       "earnings_source": "BOUND (D17): fye=1231, FY Q4 cannot report before 31 Dec 2026; latest 8-K item 2.02 filed 2026-10-20. https://data.sec.gov/submissions/CIK0000045012.json",
-      "earnings_stamped": "2026-11-09",
+      "earnings_stamped": "2026-12-07",
       "own_100_note": "Willing to own 100 shares of HAL at strike if assigned; accept oil-cycle exposure.",
-      "review_by": "2026-12-10"
+      "review_by": "2026-12-21"
     },
     {
       "ticker": "PCG",
       "added": "2026-11-09",
       "earnings_date": "2027-01-01",
       "earnings_source": "BOUND (D17): fye=1231, FY Q4 cannot report before 31 Dec 2026; latest 8-K item 2.02 filed 2026-10-22. https://data.sec.gov/submissions/CIK0001004980.json",
-      "earnings_stamped": "2026-11-09",
+      "earnings_stamped": "2026-12-07",
       "own_100_note": "Willing to own 100 shares of PCG at strike if assigned; regulated utility, wildfire tail risk accepted.",
-      "review_by": "2026-12-10"
+      "review_by": "2026-12-21"
     },
     {
       "ticker": "PFE",
       "added": "2026-11-09",
       "earnings_date": "2027-01-01",
       "earnings_source": "BOUND (D17): fye=1231, FY Q4 cannot report before 31 Dec 2026; latest 8-K item 2.02 filed 2026-11-03. https://data.sec.gov/submissions/CIK0000078003.json",
-      "earnings_stamped": "2026-11-09",
+      "earnings_stamped": "2026-12-07",
       "own_100_note": "Willing to own 100 shares of PFE at strike if assigned; large-cap pharma.",
-      "review_by": "2026-12-10"
+      "review_by": "2026-12-21"
     },
     {
       "ticker": "T",
       "added": "2026-11-09",
-      "earnings_date": "2027-01-01",
-      "earnings_source": "BOUND (D17): fye=1231, FY Q4 cannot report before 31 Dec 2026; latest 8-K item 2.02 filed 2026-10-21. https://data.sec.gov/submissions/CIK0000732717.json",
-      "earnings_stamped": "2026-11-09",
+      "earnings_date": "2027-01-27",
+      "earnings_source": "https://investors.att.com/news-and-events/news-releases/2026",
+      "earnings_stamped": "2026-12-07",
       "own_100_note": "Willing to own 100 shares of T at strike if assigned; US telecom.",
-      "review_by": "2026-12-10"
+      "review_by": "2027-01-13"
     }
   ]
 }
