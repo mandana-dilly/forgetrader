@@ -22,6 +22,11 @@ Account label = basename of DIR. ET = America/New_York.
   collateral      _put_strike_basis(contract_symbol) x 100 at CSP_PENDING /
                   CSP_OPEN, else 0. Utilisation only if state.json carries
                   cash; cash is never inferred.
+  utilisation     CSP_PENDING / CSP_OPEN / FLAT: collateral / cash.
+                  HOLDING / CC_PENDING / CC_OPEN: shares at cost, from
+                  wheel.cost_basis only (no market price):
+                  100 x cost_basis / (cash + 100 x cost_basis); n/a when
+                  cost_basis is missing, non-numeric, non-finite or <= 0.
   runs today      runs rows whose ts falls on the ET date of as-of; expected
                   2 Mon-Fri, 0 Sat/Sun (no holiday calendar).
   HALT window     runs rows with outcome LIKE '%HALT%' (the lifetime
@@ -41,6 +46,7 @@ Exit codes:
      account still gets its section, and its message is still sent)
 """
 import argparse
+import math
 import os
 import sqlite3
 import subprocess
@@ -53,6 +59,7 @@ import forgetrader_state as fs
 import watchlist
 
 ET = ZoneInfo("America/New_York")
+SHARE_STAGES = (fs.HOLDING, fs.CC_PENDING, fs.CC_OPEN)
 EXPECTED_RUNS_WEEKDAY = 2
 HALT_SHOW = 10
 LAST_RUNS = 5
@@ -148,6 +155,15 @@ def _read_state(d, et_date):
     else:
         out["collateral"] = "0"
 
+    shares = None
+    if stage in SHARE_STAGES:
+        basis = wheel.get("cost_basis")
+        if (isinstance(basis, bool) or not isinstance(basis, (int, float))
+                or not math.isfinite(basis) or basis <= 0):
+            out["util"] = "n/a (no cost_basis)"
+            return out
+        shares = basis * fs.LOT
+
     if "cash" not in state or state["cash"] is None:
         out["util"] = "n/a (cash not in state)"
     else:
@@ -158,6 +174,11 @@ def _read_state(d, et_date):
             out["util"] = "n/a (collateral unknown)"
         elif cash <= 0:
             out["util"] = f"n/a (cash {_money(cash)} in state)"
+        elif shares is not None:
+            denom = cash + shares
+            out["util"] = (f"{shares / denom * 100:.1f}% "
+                           f"({_money(shares)} / cash {_money(cash)} + shares "
+                           f"{_money(shares)} = {_money(denom)}) (shares at cost)")
         else:
             out["util"] = (f"{collateral / cash * 100:.1f}% "
                            f"({_money(collateral)} / cash {_money(cash)})")

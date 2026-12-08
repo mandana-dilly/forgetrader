@@ -12,6 +12,9 @@ Fri 2026-11-13 16:30 EST = 21:30Z, exclusive.
      windows, HALT truncation, runs today 0/2 2/2 0/0, stamps 13/15/overdue,
      STATE MISSING / JOURNAL MISSING exit 3 (in-process and as a subprocess),
      HEAD MISMATCH across two temp git repos, naive --as-of refused.
+  F18 utilisation: HOLDING / CC_PENDING / CC_OPEN at cost (cost_basis 47.5,
+     cash 474.76: 4750 / 5224.76 = 90.9%), CSP_OPEN 14.0% unchanged,
+     FLAT 0.0%, bad cost_basis -> "n/a (no cost_basis)" with rc 0.
   R  read-only: sha256 + mtime_ns of the three inputs unchanged after state
      and digest --send.
   A  alerts.send stub: once per DIR with --send, zero without; each message
@@ -82,11 +85,11 @@ def entry(ticker, review_by):
 
 
 def make_acct(state=True, journal=True, wl=True, wheel=None, drop_cash=False,
-              runs=(), name="acct", entries=None, d=None):
+              runs=(), name="acct", entries=None, d=None, cash=5000.0):
     """runs: (ts, outcome) pairs recorded through fs.record_run."""
     d = d or tmpdir(name)
     if state:
-        st = fs.fresh_flat_state(equity=5000.0, cash=5000.0)
+        st = fs.fresh_flat_state(equity=5000.0, cash=cash)
         if wheel:
             st["wheel"].update(wheel)
         if drop_cash:
@@ -176,6 +179,68 @@ def s_holding():
     check("stage HOLDING  ticker NOK  contract None" in out, "HOLDING stage line")
     check("committed collateral: 0\n" in out, "HOLDING collateral 0")
     check("days to expiry: n/a (no contract)" in out, "HOLDING dte n/a")
+
+
+def util_line(out):
+    lines = [l for l in out.splitlines() if l.startswith("capital utilisation: ")]
+    return lines[0] if len(lines) == 1 else f"util lines: {lines!r}"
+
+
+@scenario
+def s_f18_share_stages_at_cost():
+    want = ("capital utilisation: 90.9% (4750 / cash 474.76 + shares 4750 "
+            "= 5224.76) (shares at cost)")
+    for stage in (fs.CC_PENDING, fs.HOLDING, fs.CC_OPEN):
+        d = make_acct(cash=474.76,
+                      wheel={"stage": stage, "ticker": "BAC", "cost_basis": 47.5})
+        rc, out, _, _ = digest(d)
+        check(rc == 0, f"F18 {stage} rc {rc}")
+        check(util_line(out) == want, f"F18 {stage} util {util_line(out)!r}")
+        check("committed collateral: 0\n" in out, f"F18 {stage} collateral line unchanged")
+
+
+@scenario
+def s_f18_csp_open_unchanged():
+    d = make_acct(wheel={"stage": fs.CSP_OPEN, "ticker": "NOK", "contract_symbol": CONTRACT})
+    _, out, _, _ = digest(d)
+    check(util_line(out) == "capital utilisation: 14.0% (700 / cash 5000)",
+          f"F18 CSP_OPEN util byte-identical {util_line(out)!r}")
+    d2 = make_acct(cash=474.76,
+                   wheel={"stage": fs.CSP_PENDING, "ticker": "NOK", "contract_symbol": CONTRACT})
+    _, out2, _, _ = digest(d2)
+    check(util_line(out2) == "capital utilisation: 147.4% (700 / cash 474.76)",
+          f"F18 CSP_PENDING util collateral / cash {util_line(out2)!r}")
+
+
+@scenario
+def s_f18_flat():
+    d = make_acct(cash=474.76)
+    rc, out, _, _ = digest(d)
+    check(rc == 0, f"F18 FLAT rc {rc}")
+    check(util_line(out) == "capital utilisation: 0.0% (0 / cash 474.76)",
+          f"F18 FLAT util {util_line(out)!r}")
+
+
+@scenario
+def s_f18_no_cost_basis():
+    want = "capital utilisation: n/a (no cost_basis)"
+    bad = [("missing", None), ("None", None), ("str", "47.5"), ("bool", True),
+           ("zero", 0), ("negative", -47.5), ("nan", float("nan")),
+           ("inf", float("inf"))]
+    for stage in (fs.HOLDING, fs.CC_PENDING, fs.CC_OPEN):
+        for tag, basis in bad:
+            wheel = {"stage": stage, "ticker": "BAC"}
+            if tag != "missing":
+                wheel["cost_basis"] = basis
+            d = make_acct(cash=474.76, wheel=wheel)
+            if tag == "missing":
+                st = json.loads((d / "state.json").read_text())
+                st["wheel"].pop("cost_basis", None)
+                (d / "state.json").write_text(json.dumps(st))
+            rc, out, _, _ = digest(d)
+            check(rc == 0, f"F18 {stage} cost_basis {tag} rc {rc}")
+            check(util_line(out) == want, f"F18 {stage} cost_basis {tag} util {util_line(out)!r}")
+            check("0.0%" not in out, f"F18 {stage} cost_basis {tag} never 0.0%")
 
 
 @scenario
